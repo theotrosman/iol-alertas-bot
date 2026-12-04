@@ -1,0 +1,41 @@
+name: Publicar bot
+
+# Publica el bot de Telegram en Cloudflare sin necesidad de la Mac: corre solo cuando cambia algo en bot/,
+# o a mano desde la pestaña Actions ("Run workflow"). Necesita el secreto CLOUDFLARE_API_TOKEN
+# (plantilla "Edit Cloudflare Workers"); CLOUDFLARE_ACCOUNT_ID es opcional.
+# Los secretos del bot (TELEGRAM_BOT_TOKEN, GITHUB_TOKEN, etc.) quedan como están en Cloudflare: no se pisan.
+
+on:
+  push:
+    branches: [main]
+    paths: ["bot/**"]
+  workflow_dispatch:
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Probar el bot (si falla una prueba, no se publica y sigue andando la versión anterior)
+        run: node --test bot/test/bot.test.mjs
+      - name: Publicar en Cloudflare
+        working-directory: bot
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CUENTA: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          KV_ID: ${{ vars.KV_MEMORIA_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::Falta el secreto CLOUDFLARE_API_TOKEN (Settings → Secrets and variables → Actions)"; exit 1
+          fi
+          [ -n "$CUENTA" ] && export CLOUDFLARE_ACCOUNT_ID="$CUENTA"
+          if [ -z "$KV_ID" ]; then
+            echo "::error::Falta la variable KV_MEMORIA_ID (Settings → Secrets and variables → Actions → Variables). La deja bot/configurar.sh."; exit 1
+          fi
+          printf '\n[[kv_namespaces]]\nbinding = "MEMORIA"\nid = "%s"\n' "$KV_ID" >> wrangler.toml
+          npm ci || npm install
+          npx wrangler deploy --var "GITHUB_REPO:${{ github.repository }}"

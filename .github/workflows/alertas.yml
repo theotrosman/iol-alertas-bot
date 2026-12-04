@@ -1,0 +1,141 @@
+name: Alertas IOL
+
+on:
+  # El horario de GitHub es poco confiable (en este repo nunca arrancó solo), así que el que manda es el bot de
+  # Cloudflare: cada 15 minutos en horario de mercado y a las 20:30 dispara este workflow (bot/src/index.js, "scheduled").
+  # Acá queda solo el resumen diario como respaldo (20:30 y 22:05 hora argentina); el programa no lo manda dos veces.
+  # Además, un VIGILANTE cada hora en horario de mercado (11:23 a 17:23): si el bot no arrancó ninguna revisión en
+  # la última hora (Cloudflare caído), te avisa por Telegram y corre la revisión desde acá.
+  schedule:
+    - cron: "30 23 * * *"
+    - cron: "5 1 * * *"
+    - cron: "23 14-20 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "normal | premercado | prueba (mails marcados [PRUEBA], ignora horario) | resumen | mail (mail de prueba) | medir | diario | diario-prueba | mensual-prueba | aportes-ver"
+        default: "prueba"
+
+permissions:
+  contents: write   # para guardar registro/alertas.csv en el repo
+  actions: read     # para que el vigilante vea cuándo fue la última revisión
+
+concurrency:
+  group: alertas-iol
+  cancel-in-progress: false
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      # memoria entre corridas: precios en caché, backtest, alertas enviadas, registro
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            datos
+            estado.json
+            bot_estado.json
+            bot_imgs
+          key: estado-${{ github.run_id }}
+          restore-keys: estado-
+
+      - name: Revisar mercado
+        env:
+          IOL_USER: ${{ secrets.IOL_USER }}
+          IOL_PASS: ${{ secrets.IOL_PASS }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DIARIO_CLAVE: ${{ secrets.DIARIO_CLAVE }}
+          BOT_URL: ${{ vars.BOT_URL }}
+          TZ: America/Argentina/Buenos_Aires
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # repo sin configurar (por ejemplo, el repo público de plantilla): no hace nada y no falla
+          if [ -z "$IOL_USER" ]; then echo "::notice::Faltan los secretos IOL_USER/IOL_PASS: no hay nada que revisar."; exit 0; fi
+          MODO="${{ github.event.inputs.modo || 'normal' }}"
+          # respaldo del resumen diario: GitHub a veces lo dispara con horas de atraso; solo de noche cuenta como resumen
+          if [ "${{ github.event.schedule }}" = "23 14-20 * * 1-5" ]; then
+            # vigilante: ¿hubo una revisión arrancada por el bot en los últimos 50 minutos?
+            # GitHub a veces corre este horario con horas de atraso: fuera de 14:00-21:59 UTC de lunes a viernes
+            # el bot no arranca revisiones, así que no hay nada que vigilar (antes avisaba en falso a la madrugada).
+            H=$(date -u +%-H); D=$(date -u +%u)
+            if [ "$D" -gt 5 ] || [ "$H" -lt 14 ] || [ "$H" -gt 21 ]; then
+              echo "Vigilante fuera de horario de mercado ($(date -u +%H:%M) UTC): no hay revisiones que vigilar."; exit 0
+            fi
+            ULT=$(gh run list -R "${{ github.repository }}" -w alertas.yml -e workflow_dispatch -L 1 --json createdAt --jq '.[0].createdAt' 2>/dev/null || true)
+            if [ -n "$ULT" ] && [ $(( $(date -u +%s) - $(date -u -d "$ULT" +%s) )) -lt 3000 ]; then
+              echo "El bot viene arrancando las revisiones (la última: $ULT). Todo bien."; exit 0
+            fi
+            echo "El bot no arrancó revisiones en la última hora: corro una desde acá y aviso."
+            python -c "import telegram as T; T.texto('⚠️ El bot no arrancó las revisiones en la última hora (puede ser Cloudflare). Corrí una desde GitHub; si sigue así, revisá /salud.')" || true
+            MODO="normal"
+          elif [ -n "${{ github.event.schedule }}" ]; then
+            if [ "$(date +%H)" -ge 20 ]; then MODO="diario"; else echo "Horario de GitHub atrasado: no mando el resumen ahora"; exit 0; fi
+          fi
+          case "$MODO" in
+            prueba)  ARGS="--forzar --prueba" ;;
+            resumen) ARGS="--resumen" ;;
+            mail)    ARGS="--test-email" ;;
+            medir)   ARGS="--medir" ;;
+            diario)  ARGS="--diario" ;;
+            premercado) ARGS="--premercado" ;;
+            simular) ARGS="--simular" ;;
+            graficos) ARGS="--graficos" ;;
+            backtest-ver) python estrategias.py --solo-ver; exit 0 ;;
+            cedears-ver) python ver_cedears.py; exit 0 ;;
+            aportes-ver) python ver_aportes.py; exit 0 ;;
+            diario-prueba) ARGS="--diario --prueba" ;;
+            mensual-prueba) ARGS="--mensual --prueba" ;;
+            *)       ARGS="" ;;
+          esac
+          # código 3 = error ya avisado por mail por el propio programa (no duplicar el aviso de GitHub)
+          python iol_alertas.py $ARGS || [ $? -eq 3 ]
+
+      # foto del sistema para el bot de Telegram (rama aparte, se pisa en cada corrida, sin historial)
+      - name: Publicar foto para el bot
+        if: always()
+        run: |
+          if [ -f bot_estado.json ]; then
+            T=$(mktemp -d); cp bot_estado.json "$T/estado.json"
+            if [ -d bot_imgs ]; then mkdir -p "$T/imgs" && cp bot_imgs/*.png "$T/imgs/" 2>/dev/null || true; fi
+            cd "$T"
+            git init -q && git checkout -q -b bot-estado && git add -A
+            git -c user.name=iol-alertas-bot -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "estado"
+            git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" bot-estado
+          fi
+
+      # el registro de alertas se guarda en el repo (así no se pierde aunque se borre el caché)
+      - name: Guardar registro de alertas
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain registro)" ]; then
+            git config user.name "iol-alertas-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add registro
+            git commit -m "Registro de alertas $(date +%F_%H:%M)"
+            git pull --rebase -q && git push -q
+          fi
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            datos
+            estado.json
+            bot_estado.json
+            bot_imgs
+          key: estado-${{ github.run_id }}

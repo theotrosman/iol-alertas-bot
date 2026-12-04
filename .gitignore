@@ -1,0 +1,15 @@
+# NUNCA subir claves
+.env
+# entorno local y archivos generados
+.venv/
+__pycache__/
+alertas.log
+datos/
+estado.json
+*.pyc
+.DS_Store
+bot/node_modules/
+bot/.wrangler/
+bot_estado.json
+bot_imgs/
+.claude/

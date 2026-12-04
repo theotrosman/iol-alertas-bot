@@ -1,0 +1,22 @@
+name = "iol-alertas-bot"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+workers_dev = true
+
+[vars]
+# tu repo PRIVADO con el sistema (usuario/repo). Al publicar desde GitHub Actions se completa solo.
+GITHUB_REPO = "TU_USUARIO/iol-alertas"
+
+# memoria corta de la conversación (se crea con: npx wrangler kv namespace create MEMORIA)
+# bot/configurar.sh la crea y completa sola; en GitHub Actions se toma de la variable KV_MEMORIA_ID.
+# [[kv_namespaces]]
+# binding = "MEMORIA"
+# id = "..."
+
+# reloj de las alertas (GitHub no arranca solo los workflows programados de forma confiable):
+# cada 15 min de 10:00 a 18:59 (hora argentina) de lunes a viernes, el resumen diario a las 20:30,
+# y de 8:00 a 9:30 cada media hora solo para ver si entró plata ("premercado")
+[triggers]
+# Ojo: en Cloudflare el día de la semana 1 es DOMINGO (1-5 era domingo a jueves: los viernes no corría).
+# Por eso van con nombre: MON-FRI.
+crons = ["*/15 13-21 * * MON-FRI", "30 23 * * *", "0,30 11-12 * * MON-FRI"]

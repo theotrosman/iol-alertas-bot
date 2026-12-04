@@ -1,0 +1,34 @@
+name: Pruebas
+
+# Con cada cambio: prueba el bot y el sistema de alertas con datos de ejemplo. Si algo falla, te avisa por Telegram.
+on:
+  push:
+    branches: [main]
+    paths: ["*.py", "bot/**", "config.json", ".github/workflows/**"]
+  workflow_dispatch:
+
+jobs:
+  probar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Bot
+        run: node --test bot/test/bot.test.mjs
+      - name: Sistema de alertas
+        run: python pruebas.py
+      - name: Avisar si algo falló
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python -c "import telegram as T; T.texto('⚠️ Falló una prueba después del último cambio. El bot no se publicó (sigue la versión anterior). Detalle: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}')" || true

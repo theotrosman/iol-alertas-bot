@@ -1,0 +1,202 @@
+{
+  "horario_mercado": [
+    "10:00",
+    "19:00"
+  ],
+  "dias_historico": 120,
+  "no_repetir_por_dias": 3,
+  "tipos_incluidos": [
+    "ACCIONES",
+    "CEDEARS"
+  ],
+  "watchlist": [],
+  "reglas": {
+    "rsi": {
+      "activa": true,
+      "periodo": 14,
+      "sobreventa": 30,
+      "sobrecompra": 70
+    },
+    "cruce_medias": {
+      "activa": true,
+      "corta": 20,
+      "larga": 50
+    },
+    "resultado_posicion": {
+      "activa": true,
+      "take_profit_pct": 25,
+      "stop_loss_pct": -10,
+      "_nota": "stop_loss_pct no se usa mientras filtros.solo_vender_en_ganancia sea true"
+    }
+  },
+  "comisiones": {
+    "_nota": "Se actualizan solas cada semana leyendo tus operaciones reales en IOL (datos/comisiones.json).",
+    "comision_pct": 0.5,
+    "derechos_mercado_pct": 0.05,
+    "iva_pct": 21,
+    "auto_actualizar": true
+  },
+  "filtros": {
+    "compra_ganancia_neta_min_pct": 3,
+    "venta_ganancia_neta_min_pct": 2,
+    "minimo_fuentes_coincidentes": 1,
+    "solo_vender_en_ganancia": true,
+    "_nota_ventas": "Con solo_vender_en_ganancia=true nunca te sugiere vender si no ganás al menos venta_ganancia_neta_min_pct neto (el stop-loss queda apagado)."
+  },
+  "modelo": {
+    "activo": true,
+    "horizonte_dias": 20,
+    "reentrenar_cada_dias": 7,
+    "bloques_validacion": 5,
+    "ic_minimo": 0.02,
+    "venta_caida_esperada_pct": 3,
+    "universo": [],
+    "buscar_fuera_de_cartera": true
+  },
+  "noticias": {
+    "activas": true,
+    "dias": 4,
+    "alias": {
+      "GCLA": [
+        "Grupo Clarín"
+      ],
+      "YPFD": [
+        "YPF"
+      ]
+    }
+  },
+  "alternativas": {
+    "activas": true,
+    "cuantas": 3,
+    "monto_minimo_diario": 5000000,
+    "_nota": "Cuando te sugiere vender, te propone acciones del mismo tipo para comprar con esa plata."
+  },
+  "realismo": {
+    "deslizamiento_pct": 0.3,
+    "spread_maximo_pct": 2.0,
+    "monto_minimo_diario": 5000000,
+    "horizontes": [
+      20,
+      40,
+      60
+    ],
+    "min_operaciones": 30,
+    "t_minimo": 1.5,
+    "max_desvio_desde_senal_pct": 3,
+    "dias_validez_senal": 1,
+    "rebacktest_cada_dias": 7,
+    "corte_seleccion": "2025-09-01",
+    "min_operaciones_ciega": 15
+  },
+  "cedears": [
+    "NVDA",
+    "NU",
+    "GOOGL",
+    "SPY",
+    "META",
+    "MELI",
+    "VIST",
+    "EWZ",
+    "MSFT",
+    "QQQ",
+    "AMZN",
+    "AMD",
+    "TSLA",
+    "TSM",
+    "PBR",
+    "MCD",
+    "AVGO",
+    "BRKB",
+    "AAPL",
+    "KO",
+    "JPM",
+    "UBER",
+    "VALE",
+    "DIA",
+    "NFLX",
+    "PEP",
+    "V",
+    "WMT",
+    "BABA",
+    "NKE",
+    "IWM",
+    "LLY",
+    "XLE",
+    "QCOM",
+    "XLF",
+    "PFE",
+    "ADBE",
+    "JNJ",
+    "EEM",
+    "MA",
+    "CRM",
+    "CVX",
+    "XOM",
+    "PYPL",
+    "CSCO",
+    "BA",
+    "JD",
+    "HD",
+    "T",
+    "BIDU",
+    "ARKK",
+    "COST",
+    "ABBV",
+    "SHOP"
+  ],
+  "objetivos_por_accion": {},
+  "_nota_objetivos": "Objetivo de ganancia neta por acción, ej: {\"GCLA\": 5, \"YPFD\": 8}. Si no está, usa reglas.resultado_posicion.take_profit_pct.",
+  "rotacion": {
+    "activa": true,
+    "ganancia_neta_min_pct": 2,
+    "_nota": "Si tenés algo en ganancia (neto, a la punta compradora) y aparece una compra con respaldo en otro título, te avisa para rotar."
+  },
+  "tamano": {
+    "max_pct_por_titulo": 20,
+    "_nota": "Máximo de tu cuenta por título. Con solo_alcanzables=true no te avisa compras donde 1 unidad cuesta más que ese máximo.",
+    "solo_alcanzables": true
+  },
+  "depositos": {
+    "activo": true,
+    "minimo": 5000,
+    "cuantas": 3,
+    "_nota": "Si entra plata a la cuenta (más de 'minimo' o 2% de la cuenta), te manda qué podrías comprar con esa plata."
+  },
+  "freno": {
+    "max_operaciones_dia": 3,
+    "venta_apurada_dias": 10,
+    "comisiones_vs_ganancia_alerta": 0.5,
+    "_nota": "Te avisa si operás de más: más de N operaciones en un día, ventas antes de X días, o comisiones que se comen la ganancia."
+  },
+  "balances": {
+    "dias_aviso": 7,
+    "_nota": "Avisa si una compra sugerida o algo que tenés presenta balance en los próximos N días."
+  },
+  "minutos_sin_operaciones": 20,
+  "_nota_horario": "Ventana amplia: dentro de ella, el sistema detecta solo si el mercado está operando (hubo operaciones en los últimos 20 minutos).",
+  "proteccion_ganancia": {
+    "activa": true,
+    "pico_minimo_pct": 4,
+    "devolver_pct_del_pico": 40,
+    "_nota": "Si algo llegó a +4% neto (o más) y devolvió 40% de esa ganancia, te avisa mientras sigas en positivo."
+  },
+  "objetivos_precio": {
+    "_nota": "Tus niveles a mano (además del rango automático), en precio que te pagan. Ej: {\"GCLA\": {\"suba\": [2000], \"baja\": [1600]}}"
+  },
+  "rango": {
+    "ruedas": 5,
+    "_nota": "Rango normal de la semana (8 de cada 10 semanas queda adentro), recalculado cada día."
+  },
+  "bot_url": "",
+  "_nota_bot_url": "Mejor ponela como variable BOT_URL en GitHub (Settings → Secrets and variables → Actions → Variables). Ej: https://iol-alertas-bot.TU-CUENTA.workers.dev",
+  "concentracion_max_pct": 40,
+  "reglas_reales": {
+    "minimo_cerradas": 10,
+    "_nota": "Si una regla lleva ≥10 alertas reales cerradas y en promedio perdió, se apaga sola."
+  },
+  "cedears_auto": {
+    "activo": true,
+    "cuantos": 100,
+    "_nota": "Además de los CEDEARs de la lista, sigue los 100 que más se operan en BYMA (se actualiza cada semana). Sin apalancados ni inversos."
+  }
+}
