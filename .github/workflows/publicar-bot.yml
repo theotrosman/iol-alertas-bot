@@ -30,7 +30,7 @@ jobs:
           KV_ID: ${{ vars.KV_MEMORIA_ID }}
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-            echo "::error::Falta el secreto CLOUDFLARE_API_TOKEN (Settings → Secrets and variables → Actions)"; exit 1
+            echo "::notice::Sin el secreto CLOUDFLARE_API_TOKEN no se publica el bot (se publica con bot/configurar.sh)."; exit 0
           fi
           [ -n "$CUENTA" ] && export CLOUDFLARE_ACCOUNT_ID="$CUENTA"
           if [ -z "$KV_ID" ]; then
