@@ -144,6 +144,29 @@ def mail_diario_con_tabla_de_lo_que_tenes():
 
 
 @prueba
+def lo_que_tenes_contra_el_precio_promedio_de_compra():
+    """Lo que gana o pierde cada título se mide como en IOL: último precio contra el precio promedio de compra.
+    Lo que quedaría en mano si vendés ya (con comisiones y la oferta del comprador) va aparte, en chico."""
+    class IOLx:
+        def operaciones(self, *a, **k):
+            return []
+    import diario as D_
+    orig = D_.operaciones
+    D_.operaciones = lambda iol: []
+    try:
+        cartera = [{"titulo": {"simbolo": "AAPL"}, "cantidad": 10, "ppc": 1000, "ultimoPrecio": 990}]
+        r = D_.calcular(IOLx(), {"efectivo": 0}, cartera, {"AAPL": {"bid": 985}}, 0.006655)
+    finally:
+        D_.operaciones = orig
+    x = r["posiciones"][0]
+    assert round(x["res_ppc"]) == -100 and round(x["res_ppc_pct"], 2) == -1.0, x
+    assert x["resultado"] < x["res_ppc"]  # en mano es menos: comisiones y punta
+    t = D_.tabla_posiciones(r)
+    assert "-$100" in t and "Vs. tu compra" in t and "compraste a $1.000 promedio, hoy $990" in t.lower()
+    assert "🔴 AAPL: -$100 (-1,0%)" in "\n".join(D_.lineas_posiciones(r))
+
+
+@prueba
 def aviso_de_deposito_con_senales_recientes():
     h = "en el pasado ganó 55 de cada 100 veces, promedio +2.9% neto en 60 ruedas"
     est = {"AMD": {"senales_compra_ultimos_10_dias": [{"regla": "Cayó", "fecha": "2026-11-26", "ruedas_desde_la_senal": 2,

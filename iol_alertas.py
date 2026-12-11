@@ -1479,7 +1479,9 @@ def main() -> None:
         for sim, a in tenencia.items():
             cant = float(a.get("cantidad") or 0)
             bid = (cotiz.get(sim) or {}).get("bid") or float(a.get("ultimoPrecio") or 0)
-            items.append((sim, cant * bid * (1 - k), cant * float(a["ppc"]) * (1 + k)))
+            # torta contra tu precio promedio de compra, al último precio (como IOL)
+            ult = (cotiz.get(sim) or {}).get("ultimo") or float(a.get("ultimoPrecio") or 0) or bid
+            items.append((sim, cant * ult, cant * float(a["ppc"])))
         items.sort(key=lambda x: -x[1])
         (carpeta / "cartera.png").write_bytes(G.grafico_cartera(items, (caja or {}).get("disponible", 0)))
     except Exception as e:  # noqa: BLE001
@@ -2043,7 +2045,9 @@ def solo_graficos(cfg: dict) -> None:
         bid = q.get("bid") if abierto else (guardadas.get(sim) or {}).get("bid")
         bid = bid or q.get("ultimo") or float(a.get("ultimoPrecio") or 0)
         cant = float(a.get("cantidad") or 0)
-        items.append((sim, cant * bid * (1 - k), cant * float(a["ppc"]) * (1 + k)))
+        # torta contra tu precio promedio de compra, al último precio (como IOL)
+        ult = q.get("ultimo") or float(a.get("ultimoPrecio") or 0) or bid
+        items.append((sim, cant * ult, cant * float(a["ppc"])))
     items.sort(key=lambda x: -x[1])
     import graficos as G
     (BASE / "bot_imgs").mkdir(exist_ok=True)
@@ -2342,7 +2346,9 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
                 sim = a["titulo"]["simbolo"]
                 cant = float(a.get("cantidad") or 0)
                 bid = (puntas.get(sim) or {}).get("bid") or float(a.get("ultimoPrecio") or 0)
-                items.append((sim, cant * bid * (1 - k), cant * float(a["ppc"]) * (1 + k)))
+                # torta contra tu precio promedio de compra, al último precio (como IOL)
+                ult = (puntas.get(sim) or {}).get("ultimo") or float(a.get("ultimoPrecio") or 0) or bid
+                items.append((sim, cant * ult, cant * float(a["ppc"])))
             items.sort(key=lambda x: -x[1])
             (BASE / "bot_imgs").mkdir(exist_ok=True)
             (BASE / "bot_imgs" / "cartera.png").write_bytes(G.grafico_cartera(items, (caja or {}).get("disponible", 0)))

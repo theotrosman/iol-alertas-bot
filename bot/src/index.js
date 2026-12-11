@@ -308,20 +308,28 @@ function enCartera(cuenta) {
   return { ps, total: total || 1 };
 }
 
-// Lo que tenés ordenado por cómo viene, con su peso en la cuenta y un aviso si alguna pasa el tope
+// Contra tu precio promedio de compra, al último precio operado (como lo muestra IOL). Sin esos datos, la neta.
+function vsCompra(p) {
+  const ult = p.ultimo_operado || p.te_pagan_punta_compradora, ppc = p.precio_promedio_compra;
+  if (ult && ppc) return { g: p.cantidad * (ult - ppc), pct: (ult / ppc - 1) * 100, valor: p.cantidad * ult, ult, ppc };
+  return { g: p.cobrarias_si_vendes_ahora - p.plata_que_pusiste, pct: p.ganancia_neta_pct_si_vendes_ahora, valor: p.cobrarias_si_vendes_ahora };
+}
+
+// Lo que tenés ordenado por cómo viene contra tu precio de compra, con su peso en la cuenta y un aviso si alguna pasa el tope
 function textoRanking(cuenta) {
   const { ps, total } = enCartera(cuenta);
   if (!ps.length) return "No tenés acciones ni CEDEARs ahora (o IOL no me pasó los precios). Probá /plata para ver tu efectivo.";
-  const orden = [...ps].sort((a, b) => (b.ganancia_neta_pct_si_vendes_ahora ?? -1e9) - (a.ganancia_neta_pct_si_vendes_ahora ?? -1e9));
-  const L = orden.map((p, i) => {
-    const g = p.cobrarias_si_vendes_ahora - p.plata_que_pusiste;
-    return `${i + 1}. ${g >= 0 ? "🟢" : "🔴"} ${p.simbolo}: ${pc(p.ganancia_neta_pct_si_vendes_ahora) ?? "—"} (${conSigno(g)})\n` +
-      `    vale ${$(p.cobrarias_si_vendes_ahora)} · ${Math.round(p.cobrarias_si_vendes_ahora / total * 100)}% de la cuenta` +
-      (p.variacion_dia_pct != null && !isNaN(+p.variacion_dia_pct) ? ` · hoy ${pc(+p.variacion_dia_pct)}` : "");
-  });
+  const orden = ps.map(p => ({ p, v: vsCompra(p) })).sort((a, b) => (b.v.pct ?? -1e9) - (a.v.pct ?? -1e9));
+  const L = orden.map(({ p, v }, i) =>
+    `${i + 1}. ${v.g >= 0 ? "🟢" : "🔴"} ${p.simbolo}: ${pc(v.pct) ?? "—"} (${conSigno(v.g)})\n` +
+    (v.ppc ? `    compraste a ${$(v.ppc)}, ahora ${$(v.ult)}\n` : "") +
+    `    ${Math.round(p.cobrarias_si_vendes_ahora / total * 100)}% de la cuenta` +
+    (p.variacion_dia_pct != null && !isNaN(+p.variacion_dia_pct) ? ` · hoy ${pc(+p.variacion_dia_pct)}` : ""));
+  const g = orden.reduce((s, x) => s + x.v.g, 0), base = orden.reduce((s, x) => s + (x.v.valor - x.v.g), 0);
   const puesto = ps.reduce((s, p) => s + p.plata_que_pusiste, 0), cobro = ps.reduce((s, p) => s + p.cobrarias_si_vendes_ahora, 0);
-  const P = ["🏆 Lo que tenés, de la que más gana a la que más pierde (si vendieras ahora, con comisiones):", L.join("\n")];
-  P.push(`En total: pusiste ${$(puesto)} y cobrarías ${$(cobro)} → ${conSigno(cobro - puesto)} (${pc(puesto ? (cobro / puesto - 1) * 100 : 0)}).`);
+  const P = ["🏆 Lo que tenés, de la que más gana a la que más pierde (contra tu precio promedio de compra, como en IOL):", L.join("\n")];
+  P.push(`En total: ${conSigno(g)} (${pc(base ? g / base * 100 : 0)}).\n` +
+    `Si vendieras todo ya, con comisiones y la oferta del comprador: cobrarías ${$(cobro)} → ${conSigno(cobro - puesto)}.`);
   const grandes = ps.filter(p => p.cobrarias_si_vendes_ahora / total * 100 > TOPE_TITULO + 0.5)
     .sort((a, b) => b.cobrarias_si_vendes_ahora - a.cobrarias_si_vendes_ahora);  // la más pesada primero
   if (grandes.length) P.push(`⚠️ ${grandes.map(p => `${p.simbolo} es el ${Math.round(p.cobrarias_si_vendes_ahora / total * 100)}%`).join(", ")} de tu cuenta. ` +

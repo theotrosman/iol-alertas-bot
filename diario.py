@@ -186,12 +186,18 @@ def calcular(iol, caja: dict, cartera: list[dict], puntas: dict, k: float, ref=N
         fuente = "punta compradora" if q.get("bid") else "último precio"
         valor = cant * precio * (1 - k)
         costo = sum(l[0] * l[1] for l in lotes.get(sim, [])) or cant * float(a["ppc"]) * (1 + k)
+        ultimo = float(a.get("ultimoPrecio") or precio)
+        ppc = float(a.get("ppc") or 0)
         valor_pos += valor
         no_realizado += valor - costo
         costo_abierto += costo
         posiciones.append({"simbolo": sim, "cantidad": cant, "precio": precio, "fuente": fuente,
                            "ultimo": float(a.get("ultimoPrecio") or precio),
                            "hora": q.get("hora"), "valor": valor, "costo": costo, "resultado": valor - costo,
+                           # contra tu precio promedio de compra, al último precio (como lo muestra IOL): es la referencia
+                           "ppc": ppc, "valor_mercado": cant * ultimo,
+                           "res_ppc": cant * (ultimo - ppc) if ppc else valor - costo,
+                           "res_ppc_pct": (ultimo / ppc - 1) * 100 if ppc else ((valor / costo - 1) * 100 if costo else 0.0),
                            "resultado_pct": (valor / costo - 1) * 100 if costo else 0.0})
     valor_total = efectivo + valor_pos
     profit = valor_total - aportes
@@ -289,7 +295,7 @@ def _sin_cero(t: str) -> str:
 
 
 def _ent(x: float) -> str:
-    """$7.150 (sin centavos, para leer rápido)."""
+    """$1.234 (sin centavos, para leer rápido)."""
     return _sin_cero(_plata(round(x)))
 
 
@@ -345,12 +351,15 @@ def depositos_entre(desde: date, hasta: date | None = None) -> float:
 
 
 def lineas_posiciones(r: dict) -> list[str]:
-    """Una línea por cosa que tenés: 🟢/🔴, cuánto vale, cuánto gana o pierde y qué parte de la cuenta es."""
+    """Una línea por cosa que tenés: 🟢/🔴, cuánto vale, cuánto gana o pierde contra tu precio promedio de compra
+    (como IOL) y qué parte de la cuenta es."""
     tot = r.get("valor_total") or sum(x["valor"] for x in r.get("posiciones", [])) or 1
     L = []
     for x in sorted(r.get("posiciones", []), key=lambda x: -x["valor"]):
-        L.append(f"{'🟢' if x['resultado'] >= 0 else '🔴'} {x['simbolo']}: vale {_ent(x['valor'])} · "
-                 f"{_ent_signo(x['resultado'])} ({_p(x['resultado_pct'])}) · {x['valor'] / tot * 100:.0f}% de la cuenta")
+        g, gp = vs_compra(x)
+        L.append(f"{'🟢' if g >= 0 else '🔴'} {x['simbolo']}: {_ent_signo(g)} ({_p(gp)})"
+                 + (f" · compraste a {_ent(x['ppc'])}, hoy {_ent(x.get('ultimo') or x['precio'])}" if x.get("ppc") else "")
+                 + f" · {x['valor'] / tot * 100:.0f}% de la cuenta")
     return L
 
 
@@ -386,7 +395,9 @@ def armar_semanal(r: dict, historia: list[dict] | None = None, cierre: bool = Tr
         P.append(bloque)
     pos = lineas_posiciones(r)
     if pos:
-        P.append("💼 Lo que tenés (si lo vendieras hoy, con comisiones)\n" + "\n".join(pos))
+        en_mano = sum(x["resultado"] for x in r.get("posiciones", []))
+        P.append("💼 Lo que tenés (contra tu precio promedio de compra, como en IOL)\n" + "\n".join(pos)
+                 + f"\nSi vendieras todo ya, con comisiones: {_ent_signo(en_mano)}.")
     ventas = [v for v in r.get("ventas", []) if v["fecha"].date() >= lunes]
     ops = [o for o in r.get("ops", []) if o["fecha"].date() >= lunes]
     mov = []
@@ -583,7 +594,7 @@ def armar_mail(r: dict, anterior: dict | None, ref=None, consejos: list[str] | N
     L.append("")
     pos = lineas_posiciones(r)
     if pos:
-        L += ["Lo que tenés (si lo vendieras hoy, con comisiones):"] + pos + [""]
+        L += ["Lo que tenés (contra tu precio promedio de compra, como en IOL):"] + pos + [""]
 
     if mercado_txt:
         L += [f"Mercado hoy: {mercado_txt}", ""]
@@ -664,10 +675,11 @@ def armar_mensual(r: dict, historia: list[dict], anio: int, mes: int, motivos: d
     cambios = cambios_periodo(historia, inicio, fin)
     if cambios:
         tot = sum(c[1] for c in cambios)
-        arriba = sum(1 for c in cambios if c[1] >= 0)
+        arriba = sum(1 for c in cambios if round(c[1]) > 0)
+        abajo = sum(1 for c in cambios if round(c[1]) < 0)
         mejor, peor = max(cambios, key=lambda c: c[1]), min(cambios, key=lambda c: c[1])
         L.append(f"Tu cartera en el mes, sin contar lo que cargaste: {_plata_signo(tot)}. "
-                 f"{arriba} {'día' if arriba == 1 else 'días'} arriba y {len(cambios) - arriba} abajo; "
+                 f"{arriba} {'día' if arriba == 1 else 'días'} arriba y {abajo} abajo; "
                  f"el mejor fue el {mejor[0]:%d/%m} ({_plata_signo(mejor[1])}) y el peor el {peor[0]:%d/%m} ({_plata_signo(peor[1])}).")
     alt = contra_alternativas(historia, inicio, fin)
     if alt:
@@ -746,36 +758,60 @@ def _img(cid: str) -> str:
     return f'<img src="cid:{cid}" style="width:100%;max-width:592px;display:block;margin:0 0 8px 0" alt="">'
 
 
+def vs_compra(x: dict) -> tuple[float, float]:
+    """(ganancia, %) contra tu precio promedio de compra, al último precio (como IOL). Si no hay datos, la neta."""
+    if "res_ppc" in x:
+        return x["res_ppc"], x["res_ppc_pct"]
+    return x["resultado"], x["resultado_pct"]
+
+
+def texto_en_mano(x: dict) -> str:
+    """'Compraste a $1.000 promedio, hoy $990 · si vendés ya te quedan $9.783 (-$284 con comisiones y punta)'."""
+    partes = []
+    if x.get("ppc"):
+        partes.append(f"compraste a {_ent(x['ppc'])} promedio, hoy {_ent(x.get('ultimo') or x['precio'])}")
+    partes.append(f"si vendés ya te quedan {_ent(x['valor'])} ({_ent_signo(x['resultado'])} con comisiones y punta)")
+    t = " · ".join(partes)
+    return t[0].upper() + t[1:]
+
+
 def tabla_posiciones(r: dict) -> str:
-    """Tabla: cada cosa que tenés, cuánto vale, cuánto gana o pierde si la vendieras hoy y qué parte de la cuenta es."""
+    """Tabla: cada cosa que tenés, cuánto vale, cuánto gana o pierde contra tu precio promedio de compra (como IOL),
+    qué parte de la cuenta es y, abajo en chico, lo que te quedaría en mano si vendieras ya."""
     pos = sorted(r.get("posiciones", []), key=lambda x: -x["valor"])
     if not pos:
         return ""
     tot = r.get("valor_total") or sum(x["valor"] for x in pos) or 1
     th = 'style="padding:6px 4px;text-align:{};color:#6b7280;font-weight:600;font-size:12px;border-bottom:1px solid #e5e7eb"'
-    td = 'style="padding:6px 4px;text-align:{};font-size:14px;color:{};border-bottom:1px solid #f3f4f6"'
+    td = 'style="padding:6px 4px 2px 4px;text-align:{};font-size:14px;color:{}"'
     filas = ""
     for x in pos:
-        col = "#1a7f45" if x["resultado"] >= 0 else "#c0392b"
+        g, gp = vs_compra(x)
+        col = "#1a7f45" if g >= 0 else "#c0392b"
         peso = x["valor"] / tot * 100
         barra = (f'<div style="background:#eef2f7;height:6px;border-radius:3px;width:70px;display:inline-block;vertical-align:middle">'
                  f'<div style="background:#2c6fbb;height:6px;border-radius:3px;width:{min(70, max(2, round(peso * 0.7)))}px"></div></div>')
         filas += (f'<tr><td {td.format("left", "#111827")}><b>{_e(x["simbolo"])}</b></td>'
-                  f'<td {td.format("right", "#111827")}>{_e(_plata(x["valor"]).replace(",00", ""))}</td>'
-                  f'<td {td.format("right", col)}><b>{_e(_plata_signo(x["resultado"]).replace(",00", ""))}</b></td>'
-                  f'<td {td.format("right", col)}>{_e(_p(x["resultado_pct"]))}</td>'
-                  f'<td {td.format("right", "#374151")}>{peso:.0f}% {barra}</td></tr>')
-    tot_r = sum(x["resultado"] for x in pos)
-    tot_c = sum(x["costo"] for x in pos)
-    col = "#1a7f45" if tot_r >= 0 else "#c0392b"
+                  f'<td {td.format("right", "#111827")}>{_e(_ent(x.get("valor_mercado") or x["valor"]))}</td>'
+                  f'<td {td.format("right", col)}><b>{_e(_ent_signo(g))}</b></td>'
+                  f'<td {td.format("right", col)}>{_e(_p(gp))}</td>'
+                  f'<td {td.format("right", "#374151")}>{peso:.0f}% {barra}</td></tr>'
+                  f'<tr><td colspan="5" style="padding:0 4px 7px 4px;font-size:12px;color:#6b7280;border-bottom:1px solid #f3f4f6">'
+                  f'{_e(texto_en_mano(x))}</td></tr>')
+    tot_g = sum(vs_compra(x)[0] for x in pos)
+    base = sum((x["ppc"] * x["cantidad"]) if x.get("ppc") and x.get("cantidad") else x["costo"] for x in pos)
+    col = "#1a7f45" if tot_g >= 0 else "#c0392b"
     filas += (f'<tr><td {td.format("left", "#374151")}>Total</td>'
-              f'<td {td.format("right", "#374151")}>{_e(_plata(sum(x["valor"] for x in pos)).replace(",00", ""))}</td>'
-              f'<td {td.format("right", col)}><b>{_e(_plata_signo(tot_r).replace(",00", ""))}</b></td>'
-              f'<td {td.format("right", col)}>{_e(_p(tot_r / tot_c * 100 if tot_c else 0))}</td><td {td.format("right", "#374151")}></td></tr>')
+              f'<td {td.format("right", "#374151")}>{_e(_ent(sum(x.get("valor_mercado") or x["valor"] for x in pos)))}</td>'
+              f'<td {td.format("right", col)}><b>{_e(_ent_signo(tot_g))}</b></td>'
+              f'<td {td.format("right", col)}>{_e(_p(tot_g / base * 100 if base else 0))}</td><td {td.format("right", "#374151")}></td></tr>')
+    en_mano = sum(x["resultado"] for x in pos)
     return ('<table style="width:100%;border-collapse:collapse">'
-            f'<tr><th {th.format("left")}>Título</th><th {th.format("right")}>Vale hoy</th><th {th.format("right")}>Si vendés</th>'
+            f'<tr><th {th.format("left")}>Título</th><th {th.format("right")}>Vale hoy</th><th {th.format("right")}>Vs. tu compra</th>'
             f'<th {th.format("right")}>%</th><th {th.format("right")}>De la cuenta</th></tr>{filas}</table>'
-            '<div style="font-size:12px;color:#6b7280;margin-top:6px">Con lo que te pagan hoy y las comisiones de compra y venta.</div>')
+            '<div style="font-size:12px;color:#6b7280;margin-top:8px;line-height:1.45">"Vs. tu compra": último precio contra tu '
+            f'precio promedio de compra, igual que en IOL. Si vendieras todo ya, con comisiones y la oferta del comprador, '
+            f'el resultado sería {_e(_ent_signo(en_mano))}.</div>')
 
 
 def html_diario(r: dict, consejos: list[str], mercado_txt: str, cids: list[str]) -> str:

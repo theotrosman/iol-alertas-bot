@@ -71,7 +71,7 @@ def _habiles(filas):
 
 
 def _corto(x: float) -> str:
-    """$252 mil, $1,2 M: para etiquetas chicas adentro de los gráficos."""
+    """$150 mil, $1,2 M: para etiquetas chicas adentro de los gráficos."""
     a = abs(x)
     if a >= 1e6:
         t = f"${a / 1e6:.1f} M".replace(".", ",")
@@ -184,36 +184,42 @@ DIAS_CORTOS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
 def _barras_dias(ax, cambios, titulo: str) -> None:
     f = list(range(len(cambios)))
     v = [c[1] for c in cambios]
-    barras = ax.bar(f, v, color=[VERDE if x >= 0 else ROJO for x in v], width=0.62, zorder=3)
+    color = [VERDE if round(x) > 0 else ROJO if round(x) < 0 else GRIS for x in v]
+    barras = ax.bar(f, v, color=color, width=0.62, zorder=2)
     ax.axhline(0, color="#999", lw=0.8)
     pocos = len(v) <= 12
+    caja = {"boxstyle": "round,pad=0.15", "fc": "white", "ec": "none", "alpha": 0.85}
     for i, (b, x) in enumerate(zip(barras, v)):
         if pocos or x in (max(v), min(v)):
             ax.annotate(_signo(x).replace("$", r"\$") if pocos else _corto(x), (b.get_x() + b.get_width() / 2, x),
-                        ha="center", va="bottom" if x >= 0 else "top", fontsize=7.5 if pocos else 7, color="#333",
-                        xytext=(0, 3 if x >= 0 else -3), textcoords="offset points")
-            if pocos and cambios[i][2] is not None:
+                        ha="center", va="bottom" if x >= 0 else "top", fontsize=7.5 if len(v) <= 6 else 6.8, color="#333",
+                        xytext=(0, 3 if x >= 0 else -3), textcoords="offset points", bbox=caja, zorder=6)
+            if len(v) <= 6 and cambios[i][2] is not None:  # con pocos días, también el %
                 ax.annotate(_pct(cambios[i][2]), (b.get_x() + b.get_width() / 2, 0), ha="center",
                             va="top" if x >= 0 else "bottom", fontsize=6.8, color="#777",
-                            xytext=(0, -3 if x >= 0 else 3), textcoords="offset points")
-    # acumulado en el período (línea azul, en la misma escala que las barras)
+                            xytext=(0, -3 if x >= 0 else 3), textcoords="offset points", zorder=6)
+    # acumulado en el período (línea azul, en la misma escala que las barras, por detrás de las etiquetas)
     acum, s = [], 0.0
     for x in v:
         s += x
         acum.append(s)
-    ax.plot(f, acum, color=AZUL, lw=1.6, marker="o", ms=3, zorder=4, label="Acumulado")
+    ax.plot(f, acum, color=AZUL, lw=1.6, marker="o", ms=3, zorder=4, alpha=0.9, label="Acumulado")
     _estilo(ax, titulo)
     m = max([abs(x) for x in v + acum] or [1]) or 1
     ax.set_ylim(min(0, min(v + acum)) - m * 0.3, max(0, max(v + acum)) + m * 0.3)
     if pocos:
         ax.set_xticks(f)
-        ax.set_xticklabels([f"{DIAS_CORTOS[c[0].weekday()]} {c[0]:%d/%m}" for c in cambios])
+        # con muchos días, solo dd/mm (el nombre del día no entra); con pocos, "lun 07/12"
+        ax.set_xticklabels([f"{DIAS_CORTOS[c[0].weekday()]} {c[0]:%d/%m}" if len(v) <= 6 else f"{c[0]:%d/%m}" for c in cambios],
+                           fontsize=9 if len(v) <= 6 else 8)
         ax.set_xlim(-0.6, len(f) - 0.4)
     else:
         _ejes_fechas(ax, [c[0] for c in cambios])
-    sub = [f"Total del período {_signo(s)}", "línea azul: acumulado"]
-    if v:
-        sub.insert(1, f"{sum(1 for x in v if x >= 0)} días arriba y {sum(1 for x in v if x < 0)} abajo")
+    arriba, abajo = sum(1 for x in v if round(x) > 0), sum(1 for x in v if round(x) < 0)
+    quietos = len(v) - arriba - abajo
+    sub = [f"Total del período {_signo(s)}",
+           f"{arriba} {'día' if arriba == 1 else 'días'} arriba y {abajo} abajo" + (f" ({quietos} sin cambio)" if quietos else ""),
+           "línea azul: acumulado"]
     _sub(ax, "  ·  ".join(sub), VERDE if s >= 0 else ROJO)
 
 
@@ -236,7 +242,10 @@ def grafico_semana(filas: list[dict], posiciones: list[dict]) -> bytes | None:
     previas = [x for x in filas if x.get("fecha") and date.fromisoformat(x["fecha"]) < lunes]
     semana = ([previas[-1]] if previas else []) + [x for x in filas if x.get("fecha") and date.fromisoformat(x["fecha"]) >= lunes]
     cambios = [c for c in cambios_por_dia(semana) if c[0] >= lunes]
-    pos = sorted([p for p in posiciones if p.get("costo")], key=lambda p: p["resultado_pct"])
+    # contra tu precio promedio de compra, al último precio (como IOL); si falta el dato, el resultado neto
+    pos = [{**p, "resultado": p.get("res_ppc", p.get("resultado")), "resultado_pct": p.get("res_ppc_pct", p.get("resultado_pct"))}
+           for p in posiciones if p.get("costo") or p.get("ppc")]
+    pos = sorted([p for p in pos if p["resultado_pct"] is not None], key=lambda p: p["resultado_pct"])
     if not cambios and not pos:
         return None
     paneles = (1 if cambios else 0) + (1 if pos else 0)
@@ -265,7 +274,7 @@ def grafico_semana(filas: list[dict], posiciones: list[dict]) -> bytes | None:
                         va="center", ha="left" if v >= 0 else "right", fontsize=8, color="#333",
                         xytext=(4 if v >= 0 else -4, 0), textcoords="offset points")
         ax.set_axisbelow(True)
-        ax.set_title("Cada cosa que tenés, si la vendieras hoy", loc="left")
+        ax.set_title("Cada cosa que tenés, contra tu precio de compra", loc="left")
         for lado in ("top", "right"):
             ax.spines[lado].set_visible(False)
         ax.spines["left"].set_color("#bbb")
@@ -273,9 +282,9 @@ def grafico_semana(filas: list[dict], posiciones: list[dict]) -> bytes | None:
         ax.tick_params(colors="#555", labelsize=8)
         ax.grid(axis="x", color="#eee")
         ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _=None: f"{x:+g}%".replace(".", ",")))
-        tot_v = sum(p["valor"] for p in pos)
+        tot_v = sum(p.get("valor_mercado") or p["valor"] for p in pos)
         tot_r = sum(p["resultado"] for p in pos)
-        _sub(ax, f"En total {_signo(tot_r)} sobre {_corto(tot_v)} invertidos hoy (ya con la comisión de venta)",
+        _sub(ax, f"En total {_signo(tot_r)} sobre {_corto(tot_v)} (último precio vs. tu promedio de compra, como en IOL)",
              VERDE if tot_r >= 0 else ROJO)
     return _png(fig)
 
@@ -441,15 +450,15 @@ def grafico_cartera(items: list[tuple[str, float, float]], efectivo: float = 0.0
         fig.patches.append(matplotlib.patches.FancyBboxPatch((0.53, y - 0.05 / H), 0.022, 0.17 / H, boxstyle="round,pad=0.002",
                                                              transform=fig.transFigure, color=c))
         fig.text(0.57, y + 0.008, f"{s}  {v / total * 100:.0f}%".replace(".", ","), fontsize=12, fontweight="bold", color="#222")
-        linea = f"Vale hoy {_pesos(v)}" + (f"  ·  pagaste {_pesos(p)}" if s != "Efectivo" else "  ·  disponible para operar")
+        linea = f"Vale hoy {_pesos(v)}" + (f"  ·  pagaste {_pesos(p)} (precio promedio)" if s != "Efectivo" else "  ·  disponible para operar")
         fig.text(0.57, y - 0.21 / H, linea.replace("$", r"\$"), fontsize=9.5, color="#555")
         if s != "Efectivo" and p:
             dif = v - p
             porc = f"{dif / p * 100:+.1f}%".replace(".", ",")
             t = f"{'Ganando' if dif >= 0 else 'Perdiendo'} {_pesos(abs(dif))} ({porc})"
-            fig.text(0.57, y - 0.40 / H, (t + " si la vendieras hoy").replace("$", r"\$"),
+            fig.text(0.57, y - 0.40 / H, (t + " contra tu compra").replace("$", r"\$"),
                      fontsize=9, fontweight="bold", color=VERDE if dif >= 0 else ROJO)
         y -= fila / H
-    fig.text(0.53, 0.12 / H, "Verde: ganando · Rojo: perdiendo. Valor = lo que te pagan hoy menos la comisión de venta.",
+    fig.text(0.53, 0.12 / H, "Verde: ganando · Rojo: perdiendo, contra tu precio promedio de compra (como en IOL).",
              fontsize=7.2, color="#888")
     return _png(fig)

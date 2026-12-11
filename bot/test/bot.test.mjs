@@ -304,17 +304,19 @@ test("botón 'Sugerime otra opción': otras compras con respaldo, primero las qu
 
 // ---------------------------------------------------------------- /ranking, /hoy, /semana, /evolucion
 const CUENTA_R = { disponible_para_operar: 10000, posiciones: [
-  { simbolo: "GCLA", plata_que_pusiste: 62000, cobrarias_si_vendes_ahora: 61000, ganancia_neta_pct_si_vendes_ahora: -1.6, variacion_dia_pct: -0.5 },
-  { simbolo: "AMD", plata_que_pusiste: 85000, cobrarias_si_vendes_ahora: 90000, ganancia_neta_pct_si_vendes_ahora: 5.9, variacion_dia_pct: 2 },
+  { simbolo: "GCLA", cantidad: 10, precio_promedio_compra: 6100, ultimo_operado: 6150, plata_que_pusiste: 62000, cobrarias_si_vendes_ahora: 61000, ganancia_neta_pct_si_vendes_ahora: -1.6, variacion_dia_pct: -0.5 },
+  { simbolo: "AMD", cantidad: 1, precio_promedio_compra: 84000, ultimo_operado: 91000, plata_que_pusiste: 85000, cobrarias_si_vendes_ahora: 90000, ganancia_neta_pct_si_vendes_ahora: 5.9, variacion_dia_pct: 2 },
 ] };
 
-test("/ranking: de la que más gana a la que más pierde, con peso en la cuenta y aviso de concentración", () => {
+test("/ranking: contra el precio promedio de compra (como IOL), con peso en la cuenta y aviso de concentración", () => {
   const t = B.textoRanking(CUENTA_R);
   assert.ok(t.indexOf("AMD") < t.indexOf("GCLA"), t);
-  assert.match(t, /1\. 🟢 AMD: \+5,9%/);
+  assert.match(t, /1\. 🟢 AMD: \+8,3% \(\+\$7\.000\)/);
+  assert.match(t, /2\. 🟢 GCLA: \+0,8% \(\+\$500\)/);  // contra su compra va ganando, aunque si vende hoy pierde por comisiones
+  assert.match(t, /compraste a \$6\.100, ahora \$6\.150/);
   assert.match(t, /56% de la cuenta/);            // 90.000 de 161.000
   assert.match(t, /⚠️ AMD es el 56%.*GCLA es el 38%/);
-  assert.match(t, /pusiste \$147\.000 y cobrarías \$151\.000/);
+  assert.match(t, /cobrarías \$151\.000 → \+\$4\.000/);
   assert.match(B.textoRanking({ posiciones: [] }), /No tenés acciones/);
   assert.ok(B.ES_RANKING.test("cuál me gana más?") && !B.ES_RANKING.test("cómo va AMD"));
 });
