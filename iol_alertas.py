@@ -2304,6 +2304,11 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
     try:
         import graficos as G
         imagenes = {}
+        if len(G._habiles(historia)) >= 2:
+            imagenes["plata"] = G.grafico_plata(historia[-60:])
+        dias_png = G.grafico_dias(historia[-16:], "Tus últimas 3 semanas, día por día")
+        if dias_png:
+            imagenes["dias"] = dias_png
         if r["ventas"]:
             imagenes["operaciones"] = G.grafico_operaciones(r["ventas"])
         imagenes["acumulado"] = G.grafico_profit(historia)
@@ -2344,14 +2349,30 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
             exportar_foto({"tenencia_torta": {a["titulo"]["simbolo"]: float(a.get("cantidad") or 0) for a in cartera}})
         except Exception as e:  # noqa: BLE001
             log(f"Torta para el bot: {e}")
+        # la semana hasta hoy (texto y gráfico): la pide el bot con /semana, y los viernes sale sola por Telegram
+        png_s = None
+        try:
+            import graficos as G
+            png_s = G.grafico_semana(historia, r.get("posiciones", []))
+            if png_s:
+                (BASE / "bot_imgs" / "semana.png").write_bytes(png_s)
+            a_x, c_x = D.armar_semanal(r, historia, cierre=False)
+            exportar_foto({"resumen_semanal": {"fecha": hoy_txt, "titulo": a_x, "texto": c_x}})
+        except Exception as e:  # noqa: BLE001
+            log(f"Semana para el bot: {e}")
         mandar_mail_html(asunto, cuerpo, D.html_diario(r, cons, mercado_txt, list(imagenes)), imagenes)
         log(f"Aviso enviado: {asunto}")
         if datetime.now(TZ).weekday() == 4:  # viernes
             try:
-                a_s, c_s = D.armar_semanal(r)
+                a_s, c_s = D.armar_semanal(r, historia)
                 if real:
                     import telegram as TG
-                    TG.texto(f"{a_s}\n\n{c_s}")
+                    if png_s:
+                        try:
+                            TG.foto(png_s, a_s)
+                        except Exception as e:  # noqa: BLE001
+                            log(f"Gráfico semanal: {e}")
+                    TG.texto(c_s if png_s else f"{a_s}\n\n{c_s}")
                     log(f"Telegram enviado: {a_s}")
                 else:
                     print(a_s, c_s, sep="\n")
@@ -2380,8 +2401,15 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
                 imgs_m["operaciones_mes"] = G.grafico_operaciones(
                     v_m, maximo=30, titulo=f"Tus ventas de {D.MESES[ref_mes.month - 1]} (con comisiones)")
             filas_m = [f for f in historia if f["fecha"][:7] == f"{ref_mes.year}-{ref_mes.month:02d}"]
+            nombre_m = D.MESES[ref_mes.month - 1]
+            previas_m = [f for f in historia if f["fecha"] < f"{ref_mes.year}-{ref_mes.month:02d}"]
+            if len(G._habiles(previas_m[-1:] + filas_m)) >= 2:
+                imgs_m["plata_mes"] = G.grafico_plata(previas_m[-1:] + filas_m, f"Tu plata en {nombre_m}")
+            dias_m = G.grafico_dias(previas_m[-1:] + filas_m, f"Tu cartera en {nombre_m}, día por día")
+            if dias_m:
+                imgs_m["dias_mes"] = dias_m
             if filas_m:
-                imgs_m["acumulado_mes"] = G.grafico_profit(filas_m)
+                imgs_m["acumulado_mes"] = G.grafico_profit(filas_m, f"Ganancia en {nombre_m}: lo vendido y el total")
         except Exception as e:  # noqa: BLE001
             log(f"Gráficos mensuales: no pude armarlos ({e})")
         if dry:
@@ -2392,6 +2420,14 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
             res_m = sum(x["resultado"] for x in v_m) if v_m else None
             mandar_mail_html(a_m, c_m, D.html_mensual(c_m, D.MESES[ref_mes.month - 1], res_m, list(imgs_m)), imgs_m)
             log(f"Mail enviado: {a_m}")
+            if not es_prueba() and (imgs_m.get("plata_mes") or imgs_m.get("dias_mes")):
+                try:  # el gráfico del mes también por Telegram, con el titular (el detalle está en el mail)
+                    import telegram as TG
+                    TG.foto(imgs_m.get("plata_mes") or imgs_m["dias_mes"], f"🗓️ {a_m}\n\nEl detalle del mes te llegó por mail.")
+                    if imgs_m.get("plata_mes") and imgs_m.get("dias_mes"):
+                        TG.foto(imgs_m["dias_mes"], "")
+                except Exception as e:  # noqa: BLE001
+                    log(f"Gráfico mensual por Telegram: {e}")
 
 
 # ---------------------------------------------------------------- ¿el bot de Telegram anda?

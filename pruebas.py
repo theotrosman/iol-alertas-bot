@@ -66,6 +66,83 @@ def resumen_semanal():
     assert "Tu semana" in a and "subió $1.500" in t and "GCLA" in t
 
 
+def _historia_ejemplo(dias=12):
+    """Cierres de ejemplo en días hábiles (sin sábados ni domingos), terminando hoy."""
+    out, d, v = [], date.today(), 200000.0
+    while len(out) < dias:
+        if d.weekday() < 5:
+            out.append(d)
+        d -= timedelta(days=1)
+    filas = []
+    for i, f in enumerate(sorted(out)):
+        v += (-1) ** i * 900 + 150
+        filas.append({"fecha": str(f), "aportes": "200000", "valor_total": str(v), "profit": str(v - 200000),
+                      "realizado": str(100 * i), "comisiones": "0", "caucion": str(200000 + 60 * i),
+                      "dolar": str(200000 - 40 * i), "inflacion": str(200000 + 70 * i), "estimado": "",
+                      "valor_cierre": str(v), "profit_cierre": str(v - 200000)})
+    return filas
+
+
+@prueba
+def graficos_nuevos_y_mejorados():
+    h = _historia_ejemplo()
+    pos = [{"simbolo": "AMD", "valor": 90000, "costo": 85000, "resultado": 5000, "resultado_pct": 5.9},
+           {"simbolo": "GCLA", "valor": 61508, "costo": 62664, "resultado": -1156, "resultado_pct": -1.8}]
+    for png in (G.grafico_plata(h), G.grafico_profit(h), G.grafico_dias(h), G.grafico_semana(h, pos),
+                G.grafico_plata(h[:2], "Tu plata en el mes"), G.grafico_semana(h, [])):
+        assert png and png[:4] == b"\x89PNG"
+    cambios = G.cambios_por_dia(h)
+    assert len(cambios) == len(h) - 1 and round(cambios[0][1]) == round(float(h[1]["profit_cierre"]) - float(h[0]["profit_cierre"]))
+    assert G.grafico_dias(h[:1]) is None  # con un solo día no hay cambio que mostrar
+    # un día sin precio de cierre no inventa un cambio
+    hueco = [dict(x) for x in h]
+    hueco[3]["profit_cierre"] = hueco[3]["valor_cierre"] = ""
+    assert all(c[0] != date.fromisoformat(hueco[3]["fecha"]) for c in G.cambios_por_dia(hueco))
+    v = [{"simbolo": "AMD", "fecha": datetime.now(), "resultado": 2300, "resultado_pct": 7.7, "dias": 12}]
+    assert G.grafico_operaciones(v)[:4] == b"\x89PNG"
+    filas = [(date.today() - timedelta(days=60 - i), 100.0 + i) for i in range(60)]
+    assert G.grafico_accion("AMD", filas, 120, 150, 165, 161)[:4] == b"\x89PNG"
+
+
+@prueba
+def resumen_semanal_con_dia_por_dia():
+    h = _historia_ejemplo()
+    r = {"portfolio": {"total": 1300, "total_pct": 0.6}, "ventas": [], "ops": [], "profit": 1300, "profit_pct": 0.6,
+         "valor_total": 201000, "balances": ["AMD presenta balance el martes"],
+         "posiciones": [{"simbolo": "AMD", "valor": 90000, "costo": 85000, "resultado": 5000, "resultado_pct": 5.9}]}
+    a, t = D.armar_semanal(r, h)
+    assert "Tu semana" in a and "🟢 AMD" in t and "de la cuenta" in t and "Lo que viene" in t
+    if date.today().weekday() < 5:
+        assert "📊 Día por día" in t and "caución" in t
+    assert "Buen finde" not in D.armar_semanal(r, h, cierre=False)[1]
+
+
+@prueba
+def resumen_mensual_con_cartera_y_alternativas():
+    h = _historia_ejemplo(25)
+    hoy = date.today()
+    r = {"ventas": [{"fecha": datetime.now(), "simbolo": "AMD", "resultado": 500, "resultado_pct": 3.0, "dias": 10},
+                    {"fecha": datetime.now(), "simbolo": "KO", "resultado": -100, "resultado_pct": -1.0, "dias": 5}],
+         "ops": []}
+    a, t, v = D.armar_mensual(r, h, hoy.year, hoy.month)
+    assert "La mejor: AMD" in t and "La peor: KO" in t and len(v) == 2
+    if len([f for f in h if f["fecha"][:7] == f"{hoy:%Y-%m}"]) >= 2:
+        assert "días arriba" in t and "caución" in t
+    html = D.html_mensual(t, "diciembre", 400, ["plata_mes", "operaciones_mes"])
+    assert html.index("cid:plata_mes") < html.index("cid:operaciones_mes")
+
+
+@prueba
+def mail_diario_con_tabla_de_lo_que_tenes():
+    r = {"valor_total": 200000, "ventas": [], "ops": [], "realizado": 0,
+         "posiciones": [{"simbolo": "AMD", "valor": 90000, "costo": 85000, "resultado": 5000, "resultado_pct": 5.9},
+                        {"simbolo": "GCLA", "valor": 61508, "costo": 62664, "resultado": -1156, "resultado_pct": -1.8}]}
+    t = D.tabla_posiciones(r)
+    assert "AMD" in t and "45%" in t and "Total" in t
+    html = D.html_diario(r, [], "", ["plata", "operaciones"])
+    assert html.index("cid:plata") < html.index("Lo que tenés") < html.index("cid:operaciones")
+
+
 @prueba
 def aviso_de_deposito_con_senales_recientes():
     h = "en el pasado ganó 55 de cada 100 veces, promedio +2.9% neto en 60 ruedas"

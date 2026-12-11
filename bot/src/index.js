@@ -236,11 +236,15 @@ const COMANDOS = [
   { command: "avisame", description: "Aviso de precio (ej. /avisame AMD 70000)" },
   { command: "avisos", description: "Tus avisos de precio" },
   { command: "historial", description: "Cómo le fue al sistema" },
+  { command: "hoy", description: "Cómo se mueve hoy cada cosa que tenés" },
+  { command: "ranking", description: "Lo que tenés, de la que más gana a la que más pierde" },
+  { command: "semana", description: "Tu semana con gráfico: día por día y cada acción" },
+  { command: "evolucion", description: "Gráfico de tu plata vs caución, dólar e inflación" },
   { command: "olvidar", description: "Borrar la conversación" },
   { command: "ayuda", description: "Qué le podés preguntar" },
 ];
 const AYUDA = "Comandos disponibles:\n\n" + COMANDOS.map(c => `/${c.command} · ${c.description}`).join("\n") +
-  "\n\nTambién podés escribir normal: \"cómo va AMD\", \"si meto 300000 pesos\", \"vendé GCLA\".";
+  "\n\nTambién podés escribir normal: \"cómo va AMD\", \"si meto 300000 pesos\", \"vendé GCLA\", \"cómo vengo esta semana\", \"cuál me gana más\".";
 
 // Telegram solo manda lo que se pidió al conectar el bot: si no incluye los botones (callback_query), tocarlos
 // no hace nada. Se revisa y se corrige solo, sin tener que entrar a /setup.
@@ -291,6 +295,84 @@ async function textoSalud(env, foto) {
   const ult = (foto || {}).actualizado ? `Última revisión del sistema: ${foto.actualizado.slice(8, 10)}/${foto.actualizado.slice(5, 7)} a las ${foto.actualizado.slice(11, 16)}.` : "";
   if (s_.ok) return `Todo funciona correctamente: IOL, la IA, la memoria y Telegram.\n\n${ult}`;
   return `Se detectaron problemas:\n\n${s_.problemas.map(x => `• ${x}`).join("\n\n")}\n\n${ult}`;
+}
+
+// ------------------------------------------------------------------ /ranking, /hoy, /semana, /evolucion (sin IA)
+const TOPE_TITULO = 20;  // % de la cuenta por título (mismo tope que usa el sistema al sugerir compras)
+const ddmm = f => f ? `${String(f).slice(8, 10)}/${String(f).slice(5, 7)}` : "";
+const conSigno = n => (n >= 0 ? "+" : "") + $(n);
+
+function enCartera(cuenta) {
+  const ps = (cuenta.posiciones || []).filter(p => p.cobrarias_si_vendes_ahora != null && p.plata_que_pusiste);
+  const total = ps.reduce((s, p) => s + p.cobrarias_si_vendes_ahora, 0) + (cuenta.disponible_para_operar || 0) + (cuenta.dolares_en_pesos || 0);
+  return { ps, total: total || 1 };
+}
+
+// Lo que tenés ordenado por cómo viene, con su peso en la cuenta y un aviso si alguna pasa el tope
+function textoRanking(cuenta) {
+  const { ps, total } = enCartera(cuenta);
+  if (!ps.length) return "No tenés acciones ni CEDEARs ahora (o IOL no me pasó los precios). Probá /plata para ver tu efectivo.";
+  const orden = [...ps].sort((a, b) => (b.ganancia_neta_pct_si_vendes_ahora ?? -1e9) - (a.ganancia_neta_pct_si_vendes_ahora ?? -1e9));
+  const L = orden.map((p, i) => {
+    const g = p.cobrarias_si_vendes_ahora - p.plata_que_pusiste;
+    return `${i + 1}. ${g >= 0 ? "🟢" : "🔴"} ${p.simbolo}: ${pc(p.ganancia_neta_pct_si_vendes_ahora) ?? "—"} (${conSigno(g)})\n` +
+      `    vale ${$(p.cobrarias_si_vendes_ahora)} · ${Math.round(p.cobrarias_si_vendes_ahora / total * 100)}% de la cuenta` +
+      (p.variacion_dia_pct != null && !isNaN(+p.variacion_dia_pct) ? ` · hoy ${pc(+p.variacion_dia_pct)}` : "");
+  });
+  const puesto = ps.reduce((s, p) => s + p.plata_que_pusiste, 0), cobro = ps.reduce((s, p) => s + p.cobrarias_si_vendes_ahora, 0);
+  const P = ["🏆 Lo que tenés, de la que más gana a la que más pierde (si vendieras ahora, con comisiones):", L.join("\n")];
+  P.push(`En total: pusiste ${$(puesto)} y cobrarías ${$(cobro)} → ${conSigno(cobro - puesto)} (${pc(puesto ? (cobro / puesto - 1) * 100 : 0)}).`);
+  const grandes = ps.filter(p => p.cobrarias_si_vendes_ahora / total * 100 > TOPE_TITULO + 0.5)
+    .sort((a, b) => b.cobrarias_si_vendes_ahora - a.cobrarias_si_vendes_ahora);  // la más pesada primero
+  if (grandes.length) P.push(`⚠️ ${grandes.map(p => `${p.simbolo} es el ${Math.round(p.cobrarias_si_vendes_ahora / total * 100)}%`).join(", ")} de tu cuenta. ` +
+    `El sistema no sugiere pasar del ${TOPE_TITULO}% por título: si cae fuerte, pega en toda la cartera.`);
+  const nota = (cuenta.TEXTOS_LISTOS_PARA_USAR || {}).nota_precio;
+  if (nota) P.push(nota);
+  return P.join("\n\n");
+}
+
+// Cuánto se mueve hoy la cartera, con la variación del día que da IOL para cada título
+function textoHoy(cuenta) {
+  const { ps } = enCartera(cuenta);
+  const con = ps.filter(p => p.variacion_dia_pct != null && !isNaN(+p.variacion_dia_pct))
+    .map(p => { const v = +p.variacion_dia_pct, val = p.cobrarias_si_vendes_ahora; return { ...p, v, plata: val - val / (1 + v / 100) }; });
+  if (!con.length) return "IOL no me pasó la variación del día de lo que tenés. Probá /ranking para ver cómo viene cada una contra tu compra.";
+  const tot = con.reduce((s, p) => s + p.plata, 0), base = con.reduce((s, p) => s + p.cobrarias_si_vendes_ahora - p.plata, 0);
+  const abierto = mercadoAbierto();
+  const P = [`${tot >= 0 ? "📈" : "📉"} ${abierto ? "Hoy" : "En la última rueda"} tu cartera ${tot >= 0 ? "sube" : "baja"} ${$(Math.abs(tot))} (${pc(base ? tot / base * 100 : 0)}).`];
+  P.push([...con].sort((a, b) => b.plata - a.plata).map(p => `${p.v >= 0 ? "🟢" : "🔴"} ${p.simbolo}: ${pc(p.v)} (${conSigno(p.plata)})`).join("\n"));
+  const mejor = [...con].sort((a, b) => b.v - a.v)[0], peor = [...con].sort((a, b) => a.v - b.v)[0];
+  if (con.length > 1 && mejor.v > 0) P.push(`La que más empuja: ${mejor.simbolo} (${pc(mejor.v)}).` + (peor.v < 0 ? ` La que más tira para abajo: ${peor.simbolo} (${pc(peor.v)}).` : ""));
+  P.push(abierto ? "Es la variación contra el cierre de ayer (no cuenta lo que pagaste: para eso, /ranking)."
+    : `El mercado está cerrado: es cómo cerró la última rueda. ${proximaApertura() ? `Abre ${proximaApertura()}.` : ""}`.trim());
+  return P.join("\n\n");
+}
+
+function textoSemana(foto) {
+  const s_ = (foto || {}).resumen_semanal;
+  if (!s_ || !s_.texto) return "Todavía no tengo el resumen de la semana: se arma con el resumen diario de las 20:30. Probá después de esa hora.";
+  const hoy = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Argentina/Buenos_Aires" });
+  return `${s_.titulo}\n\n${s_.texto}` + (s_.fecha && s_.fecha !== hoy ? `\n\n(Con los cierres hasta el ${ddmm(s_.fecha)}: se actualiza cada noche a las 20:30.)` : "");
+}
+
+function textoEvolucion(foto) {
+  const r = (foto || {}).resumen_diario;
+  if (!r || r.cobrarias_si_vendes_todo == null) return "Todavía no tengo el gráfico de tu plata: se dibuja con el resumen diario de las 20:30.";
+  const dif = r.cobrarias_si_vendes_todo - (r.aportes || 0);
+  return [`📈 Tu plata al ${ddmm(r.fecha)}`,
+    `Si vendieras todo: ${$(r.cobrarias_si_vendes_todo)}\nLo que pusiste: ${$(r.aportes)}\nResultado: ${conSigno(dif)} (${pc(r.aportes ? dif / r.aportes * 100 : 0)})`,
+    r.vs_caucion != null ? `${r.vs_caucion >= 0 ? "✅" : "❌"} Contra dejarla en caución: ${conSigno(r.vs_caucion)}.` : null,
+    `Vendido hasta hoy: ${conSigno(r.ganancia_realizada_total || 0)} · comisiones pagadas: ${$(r.comisiones_pagadas || 0)}.`,
+    "En el gráfico: la zona verde/roja es lo que ganás o perdés contra lo que pusiste; las otras líneas, qué tendrías en caución, en dólar MEP o al ritmo de la inflación.",
+  ].filter(Boolean).join("\n\n");
+}
+
+// Manda el gráfico con el texto de epígrafe (si entra) o el gráfico y después el texto. Sin gráfico, solo el texto.
+async function conImagen(env, chat, imagen, texto) {
+  const png = await traerImagen(env, imagen).catch(() => null);
+  if (png && texto.length <= 1000 && await mandarFoto(env, chat, png, texto)) return;
+  if (png) await mandarFoto(env, chat, png, "");
+  return responder(env, chat, texto);
 }
 
 // ------------------------------------------------------------------ avisos de precio (/avisame AMD 70000)
@@ -506,6 +588,13 @@ async function atender(upd, env) {
   if (texto === "/accion") return responder(env, chat, "Indicá el título, por ejemplo: /accion AMD");
   if (texto === "/meto") return responder(env, chat, "Indicá el monto, por ejemplo: /meto 200usd o /meto 300000");
   if (texto === "/avisos") return responder(env, chat, await textoAvisos(env));
+  if (texto === "/semana" || ES_SEMANA.test(texto)) return conImagen(env, chat, "semana", textoSemana(await fotoSistema(env)));
+  if (texto === "/evolucion" || texto === "/evolución") {
+    await conImagen(env, chat, "plata", textoEvolucion(await fotoSistema(env)));
+    const dias = await traerImagen(env, "dias").catch(() => null);
+    if (dias) await mandarFoto(env, chat, dias, "Día por día, sin contar lo que cargaste.");
+    return;
+  }
   if (texto === "/historial") { const f_h = await fotoSistema(env); return responder(env, chat, textoHistorial(f_h) + await textoSeguidas(env, f_h)); }
   const borra = texto.match(/^\/?(?:borraraviso|borrar aviso|sac[aá] (?:el )?aviso)\s+(?:de\s+)?([A-Za-z0-9.]+)/i);
   if (borra) return responder(env, chat, await borrarAvisos(env, borra[1]));
@@ -528,6 +617,8 @@ async function atender(upd, env) {
       return responder(env, chat, `No pude leer tu cuenta de IOL recién (IOL respondió con un error). Probá de nuevo en un minuto; si sigue, mandá /salud.`);
     else return responder(env, chat, `No pude entrar a tu cuenta de IOL (${cuenta.error.replace(/^Error: /, "")}): puede ser que cambiaste la clave o que IOL está caído. Sin eso no te puedo contestar con números.`);
   }
+  if (texto === "/ranking" || ES_RANKING.test(texto)) return responder(env, chat, textoRanking(cuenta));
+  if (texto === "/hoy" || ES_HOY.test(texto)) return responder(env, chat, textoHoy(cuenta));
   let pregunta = texto === "/estado" ? "¿Cómo está mi cuenta ahora? En 2-3 líneas."
     : texto === "/senales" ? "¿Qué compras con respaldo hay hoy según el sistema? Explicalas simple, con precio y por qué."
     : texto === "/recomendar" ? "qué me recomendás comprar"
@@ -1257,6 +1348,9 @@ const ALIAS = { YPFD: ["YPF"], GCLA: ["Grupo Clarín"], GGAL: ["Galicia"], PAMP:
   SPY: ["S&P 500"], KO: ["Coca-Cola"], AMD: ["AMD"], BABA: ["Alibaba"], NU: ["Nubank"] };
 const ESPANOL = new Set(["YPFD", "GCLA", "GGAL", "PAMP", "BMA", "TXAR", "ALUA", "CEPU", "TGSU2", "LOMA", "SUPV", "BBAR", "EDN", "TECO2"]);
 
+const ES_SEMANA = /^(?:y\s+)?(?:resumen\s+(?:de\s+)?(?:la\s+|esta\s+)?semana|c[oó]mo\s+(?:me\s+fue|vengo|voy|va)\s+(?:en\s+)?(?:la\s+|esta\s+)semana|mi\s+semana)\s*\??$/i;
+const ES_RANKING = /^(?:ranking|cu[aá]l(?:es)?\s+(?:me\s+)?(?:gana|ganan|rinde|rinden)\s+m[aá]s|qu[eé]\s+(?:me\s+)?(?:gana|rinde)\s+m[aá]s)\s*\??$/i;
+const ES_HOY = /^(?:qu[eé]\s+(?:se\s+)?movi[oó]\s+hoy|c[oó]mo\s+se\s+mueve\s+(?:mi\s+cartera\s+)?hoy)\s*\??$/i;
 function quiereCartera(t) { return /resumen|cartera|mis acciones|qu[eé] tengo|cu[aá]nto tengo|c[oó]mo vengo|estado|portafolio|portfolio|porfolio|distribu/i.test(t); }
 
 function quiereNoticias(t) { return /noticia|novedad|news|qu[eé] pas[oó] con|qu[eé] est[aá] pasando|por qu[eé] (sube|baja|cay[oó]|subi[oó])/i.test(t); }

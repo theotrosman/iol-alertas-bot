@@ -281,31 +281,140 @@ def lineas_portfolio(pf: dict | None) -> list[str]:
     return L
 
 
-def armar_semanal(r: dict) -> tuple[str, str]:
-    """Resumen de la semana para Telegram: cuánto ganó o perdió la cartera, ventas y operaciones."""
+DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+
+
+def _sin_cero(t: str) -> str:
+    return t.replace(",00", "")
+
+
+def _ent(x: float) -> str:
+    """$7.150 (sin centavos, para leer rápido)."""
+    return _sin_cero(_plata(round(x)))
+
+
+def _ent_signo(x: float) -> str:
+    return _sin_cero(_plata_signo(round(x)))
+
+
+def cambios_periodo(historia: list[dict], desde: date, hasta: date | None = None) -> list[tuple[date, float, float | None]]:
+    """Cuánto subió o bajó la cartera cada día entre dos fechas (sin contar depósitos). Usa el cierre anterior a
+    'desde' como base, así el primer día también cuenta."""
+    import graficos as G
+    previas = [f for f in historia if f.get("fecha") and date.fromisoformat(f["fecha"]) < desde]
+    dentro = [f for f in historia if f.get("fecha") and desde <= date.fromisoformat(f["fecha"]) <= (hasta or date.max)]
+    return [c for c in G.cambios_por_dia(previas[-1:] + dentro) if c[0] >= desde]
+
+
+def contra_alternativas(historia: list[dict], desde: date, hasta: date | None = None) -> list[tuple[str, float, float]]:
+    """En el período: cuánto cambió tu cuenta (sin contar depósitos) y cuánto hubiera cambiado la misma plata en
+    caución, dólar MEP o al ritmo de la inflación. [(nombre, cuenta, alternativa)]"""
+    previas = [f for f in historia if f.get("fecha") and date.fromisoformat(f["fecha"]) < desde]
+    dentro = [f for f in historia if f.get("fecha") and desde <= date.fromisoformat(f["fecha"]) <= (hasta or date.max)]
+    filas = previas[-1:] + dentro
+    out = []
+    for clave, nombre in (("caucion", "la caución"), ("dolar", "el dólar MEP"), ("inflacion", "la inflación")):
+        con = [f for f in filas if f.get(clave)]
+        if len(con) < 2:
+            continue
+        x, y = con[0], con[-1]
+        if x.get("profit_cierre") and y.get("profit_cierre"):  # a precio de cierre, igual que el día por día
+            cuenta = float(y["profit_cierre"]) - float(x["profit_cierre"])
+        else:
+            cuenta = (float(y["valor_total"]) - float(y["aportes"])) - (float(x["valor_total"]) - float(x["aportes"]))
+        alt = (float(y[clave]) - float(y["aportes"])) - (float(x[clave]) - float(x["aportes"]))
+        out.append((nombre, cuenta, alt))
+    return out
+
+
+def linea_alternativas(alt: list[tuple[str, float, float]]) -> str:
+    """'✅ Le ganaste a la caución: tu cuenta +$500, la caución +$300' (una línea por alternativa)."""
+    L = []
+    for n, c, a in alt:
+        art = n.replace("la ", "a la ", 1) if n.startswith("la ") else n.replace("el ", "al ", 1)
+        L.append(f"{'✅ Le ganaste' if c >= a else '❌ Perdiste contra'} {art if c >= a else n}: "
+                 f"tu cuenta {_ent_signo(c)}, {n} {_ent_signo(a)}.")
+    return "\n".join(L)
+
+
+def depositos_entre(desde: date, hasta: date | None = None) -> float:
+    try:
+        return sum(m for d, m in depositos_registrados() if desde <= d <= (hasta or date.max))
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def lineas_posiciones(r: dict) -> list[str]:
+    """Una línea por cosa que tenés: 🟢/🔴, cuánto vale, cuánto gana o pierde y qué parte de la cuenta es."""
+    tot = r.get("valor_total") or sum(x["valor"] for x in r.get("posiciones", [])) or 1
+    L = []
+    for x in sorted(r.get("posiciones", []), key=lambda x: -x["valor"]):
+        L.append(f"{'🟢' if x['resultado'] >= 0 else '🔴'} {x['simbolo']}: vale {_ent(x['valor'])} · "
+                 f"{_ent_signo(x['resultado'])} ({_p(x['resultado_pct'])}) · {x['valor'] / tot * 100:.0f}% de la cuenta")
+    return L
+
+
+def armar_semanal(r: dict, historia: list[dict] | None = None, cierre: bool = True) -> tuple[str, str]:
+    """Resumen de la semana para Telegram, en bloques cortos: cuánto se movió la cartera (y cada día), cómo viene
+    cada cosa que tenés, qué operaste, contra la caución, lo que viene y el total desde que empezaste."""
     hoy = date.today()
+    lunes = hoy - timedelta(days=hoy.weekday())
     pf = r.get("portfolio") or {}
-    sem = pf.get("semana")
+    cambios = cambios_periodo(historia, lunes) if historia else []
+    if cambios:
+        sem = sum(c[1] for c in cambios)
+        base = next((float(f["valor_cierre"] or f["valor_total"]) for f in reversed(historia)
+                     if f.get("fecha") and date.fromisoformat(f["fecha"]) < lunes and (f.get("valor_cierre") or f.get("valor_total"))), None)
+        sem_pct = sem / base * 100 if base else (pf.get("semana_pct") or 0)
+    else:
+        sem, sem_pct = pf.get("semana"), pf.get("semana_pct") or 0
     P = []
     if sem is not None:
         P.append(("Buenas noticias: " if sem >= 0 else "Atención: ") +
-                 f"Esta semana tu cartera {'subió' if sem >= 0 else 'bajó'} {_plata(abs(sem)).replace(',00', '')} "
-                 f"({_p(pf.get('semana_pct') or 0)}), sin contar la plata que cargaste.")
+                 f"Esta semana tu cartera {'subió' if sem >= 0 else 'bajó'} {_ent(abs(sem))} "
+                 f"({_p(sem_pct)}), sin contar la plata que cargaste.")
     else:
         P.append("Esta semana todavía no tengo cómo comparar el valor de tu cartera (empecé a guardar el cierre hace poco).")
-    lunes = hoy - timedelta(days=hoy.weekday())
+    if cambios:
+        dias = [f"{DIAS[d.weekday()][:3]} {d:%d/%m}: {_ent_signo(v)}" + (f" ({_p(pc)})" if pc is not None else "")
+                for d, v, pc in cambios]
+        bloque = "📊 Día por día\n" + "\n".join(dias)
+        if len(cambios) >= 2:
+            mejor, peor = max(cambios, key=lambda c: c[1]), min(cambios, key=lambda c: c[1])
+            bloque += (f"\nMejor día: el {DIAS[mejor[0].weekday()]} ({_ent_signo(mejor[1])}); "
+                       f"peor: el {DIAS[peor[0].weekday()]} ({_ent_signo(peor[1])}).")
+        P.append(bloque)
+    pos = lineas_posiciones(r)
+    if pos:
+        P.append("💼 Lo que tenés (si lo vendieras hoy, con comisiones)\n" + "\n".join(pos))
     ventas = [v for v in r.get("ventas", []) if v["fecha"].date() >= lunes]
     ops = [o for o in r.get("ops", []) if o["fecha"].date() >= lunes]
+    mov = []
     if ventas:
         res = sum(v["resultado"] for v in ventas)
-        P.append(f"Vendiste {len(ventas)} {'vez' if len(ventas) == 1 else 'veces'} y te dejó {_plata_signo(res).replace(',00', '')}, ya con comisiones.")
-    P.append(f"Operaste {len(ops)} {'vez' if len(ops) == 1 else 'veces'} en la semana." if ops else "No operaste en la semana.")
-    for x in sorted(r.get("posiciones", []), key=lambda x: -x["valor"]):
-        P.append(f"{x['simbolo']}: vale {_plata(x['valor']).replace(',00', '')}, "
-                 f"{'ganarías' if x['resultado'] >= 0 else 'perderías'} {_plata(abs(x['resultado'])).replace(',00', '')} ({_p(x['resultado_pct'])}) si vendieras hoy.")
+        mov.append(f"Vendiste {len(ventas)} {'vez' if len(ventas) == 1 else 'veces'} y te dejó {_ent_signo(res)}, ya con comisiones.")
+        if len(ventas) >= 2:
+            mj = max(ventas, key=lambda v: v["resultado"])
+            mov.append(f"La mejor venta: {mj['simbolo']} ({_ent_signo(mj['resultado'])}).")
+    if ops:
+        com = sum(o.get("aranceles", 0) for o in ops)
+        mov.append(f"Operaste {len(ops)} {'vez' if len(ops) == 1 else 'veces'} en la semana"
+                   + (f" y pagaste {_ent(com)} de comisiones." if com > 0.5 else "."))
+    else:
+        mov.append("No operaste en la semana.")
+    dep = depositos_entre(lunes) if historia is not None else 0.0
+    if abs(dep) > 1:
+        mov.append(f"{'Cargaste' if dep > 0 else 'Sacaste'} {_ent(abs(dep))} {'a' if dep > 0 else 'de'} la cuenta.")
+    P.append("🔁 Movimientos\n" + "\n".join(mov))
+    alt = contra_alternativas(historia, lunes) if historia else []
+    if alt:
+        P.append("⚖️ Contra otras opciones (en la semana, con la misma plata)\n" + linea_alternativas(alt))
+    if r.get("balances"):
+        P.append("📆 Lo que viene\n" + "\n".join(f"• {b}" for b in r["balances"]))
     h = _hace(r.get("primera"))
-    P.append(f"Desde que empezaste{f' ({h})' if h else ''}: {_plata_signo(pf.get('total', r['profit'])).replace(',00', '')} ({_p(pf.get('total_pct', r['profit_pct']))}).")
-    P.append("Buen fin de semana. El lunes retomo el seguimiento del mercado.")
+    P.append(f"Desde que empezaste{f' ({h})' if h else ''}: {_ent_signo(pf.get('total', r['profit']))} ({_p(pf.get('total_pct', r['profit_pct']))}).")
+    if cierre:
+        P.append("Buen fin de semana. El lunes retomo el seguimiento del mercado.")
     asunto = f"📅 Tu semana ({lunes:%d/%m} al {hoy:%d/%m})"
     return asunto, "\n\n".join(P)
 
@@ -472,6 +581,9 @@ def armar_mail(r: dict, anterior: dict | None, ref=None, consejos: list[str] | N
         dif = r["valor_total"] - r["vs"]["caucion"]
         L.append(f"Contra haber dejado la plata en caución: {'vas ' + _plata_signo(dif) + ' mejor ✅' if dif >= 0 else 'vas ' + _plata(abs(dif)) + ' peor ❌'}")
     L.append("")
+    pos = lineas_posiciones(r)
+    if pos:
+        L += ["Lo que tenés (si lo vendieras hoy, con comisiones):"] + pos + [""]
 
     if mercado_txt:
         L += [f"Mercado hoy: {mercado_txt}", ""]
@@ -542,14 +654,27 @@ def armar_mensual(r: dict, historia: list[dict], anio: int, mes: int, motivos: d
     if ventas:
         g = sum(1 for x in ventas if x["resultado"] > 0)
         L.append(f"{len(ventas)} {'venta' if len(ventas) == 1 else 'ventas'}: {g} con ganancia y {len(ventas) - g} con pérdida.")
+    if len(ventas) >= 2:
+        mj, pj = max(ventas, key=lambda x: x["resultado"]), min(ventas, key=lambda x: x["resultado"])
+        L.append(f"La mejor: {mj['simbolo']} ({_plata_signo(mj['resultado'])}, {_p(mj['resultado_pct'])}). "
+                 f"La peor: {pj['simbolo']} ({_plata_signo(pj['resultado'])}, {_p(pj['resultado_pct'])}).")
     L.append("")  # ← gráficos
-    filas = [f for f in historia if f["fecha"][:7] == f"{anio}-{mes:02d}" and f.get("caucion")]
-    if len(filas) >= 2:
-        a, b = filas[0], filas[-1]
-        cuenta = (float(b["valor_total"]) - float(b["aportes"])) - (float(a["valor_total"]) - float(a["aportes"]))
-        cau = (float(b["caucion"]) - float(b["aportes"])) - (float(a["caucion"]) - float(a["aportes"]))
-        L.append(f"Tu cuenta (si vendieras todo) cambió {_plata_signo(cuenta)} en el mes; en caución hubiera cambiado "
-                 f"{_plata_signo(cau)} → {'mejor ✅' if cuenta >= cau else 'peor ❌'}.")
+    inicio = date(anio, mes, 1)
+    fin = (date(anio + (mes == 12), mes % 12 + 1, 1) - timedelta(days=1))
+    cambios = cambios_periodo(historia, inicio, fin)
+    if cambios:
+        tot = sum(c[1] for c in cambios)
+        arriba = sum(1 for c in cambios if c[1] >= 0)
+        mejor, peor = max(cambios, key=lambda c: c[1]), min(cambios, key=lambda c: c[1])
+        L.append(f"Tu cartera en el mes, sin contar lo que cargaste: {_plata_signo(tot)}. "
+                 f"{arriba} {'día' if arriba == 1 else 'días'} arriba y {len(cambios) - arriba} abajo; "
+                 f"el mejor fue el {mejor[0]:%d/%m} ({_plata_signo(mejor[1])}) y el peor el {peor[0]:%d/%m} ({_plata_signo(peor[1])}).")
+    alt = contra_alternativas(historia, inicio, fin)
+    if alt:
+        L += ["Contra otras opciones (la misma plata, en el mes):"] + ["• " + x for x in linea_alternativas(alt).split("\n")]
+    dep = depositos_entre(inicio, fin)
+    if abs(dep) > 1:
+        L.append(f"En el mes {'cargaste' if dep > 0 else 'sacaste'} {_plata(abs(dep))} (no cuenta como ganancia).")
     L.append(f"Operaste {len(ops)} {'vez' if len(ops) == 1 else 'veces'} y pagaste {_plata(com)} de comisiones.")
     dec = decisiones(ventas, motivos or {})
     if dec:
@@ -621,6 +746,38 @@ def _img(cid: str) -> str:
     return f'<img src="cid:{cid}" style="width:100%;max-width:592px;display:block;margin:0 0 8px 0" alt="">'
 
 
+def tabla_posiciones(r: dict) -> str:
+    """Tabla: cada cosa que tenés, cuánto vale, cuánto gana o pierde si la vendieras hoy y qué parte de la cuenta es."""
+    pos = sorted(r.get("posiciones", []), key=lambda x: -x["valor"])
+    if not pos:
+        return ""
+    tot = r.get("valor_total") or sum(x["valor"] for x in pos) or 1
+    th = 'style="padding:6px 4px;text-align:{};color:#6b7280;font-weight:600;font-size:12px;border-bottom:1px solid #e5e7eb"'
+    td = 'style="padding:6px 4px;text-align:{};font-size:14px;color:{};border-bottom:1px solid #f3f4f6"'
+    filas = ""
+    for x in pos:
+        col = "#1a7f45" if x["resultado"] >= 0 else "#c0392b"
+        peso = x["valor"] / tot * 100
+        barra = (f'<div style="background:#eef2f7;height:6px;border-radius:3px;width:70px;display:inline-block;vertical-align:middle">'
+                 f'<div style="background:#2c6fbb;height:6px;border-radius:3px;width:{min(70, max(2, round(peso * 0.7)))}px"></div></div>')
+        filas += (f'<tr><td {td.format("left", "#111827")}><b>{_e(x["simbolo"])}</b></td>'
+                  f'<td {td.format("right", "#111827")}>{_e(_plata(x["valor"]).replace(",00", ""))}</td>'
+                  f'<td {td.format("right", col)}><b>{_e(_plata_signo(x["resultado"]).replace(",00", ""))}</b></td>'
+                  f'<td {td.format("right", col)}>{_e(_p(x["resultado_pct"]))}</td>'
+                  f'<td {td.format("right", "#374151")}>{peso:.0f}% {barra}</td></tr>')
+    tot_r = sum(x["resultado"] for x in pos)
+    tot_c = sum(x["costo"] for x in pos)
+    col = "#1a7f45" if tot_r >= 0 else "#c0392b"
+    filas += (f'<tr><td {td.format("left", "#374151")}>Total</td>'
+              f'<td {td.format("right", "#374151")}>{_e(_plata(sum(x["valor"] for x in pos)).replace(",00", ""))}</td>'
+              f'<td {td.format("right", col)}><b>{_e(_plata_signo(tot_r).replace(",00", ""))}</b></td>'
+              f'<td {td.format("right", col)}>{_e(_p(tot_r / tot_c * 100 if tot_c else 0))}</td><td {td.format("right", "#374151")}></td></tr>')
+    return ('<table style="width:100%;border-collapse:collapse">'
+            f'<tr><th {th.format("left")}>Título</th><th {th.format("right")}>Vale hoy</th><th {th.format("right")}>Si vendés</th>'
+            f'<th {th.format("right")}>%</th><th {th.format("right")}>De la cuenta</th></tr>{filas}</table>'
+            '<div style="font-size:12px;color:#6b7280;margin-top:6px">Con lo que te pagan hoy y las comisiones de compra y venta.</div>')
+
+
 def html_diario(r: dict, consejos: list[str], mercado_txt: str, cids: list[str]) -> str:
     hoy = date.today()
     v = r["ventas"]
@@ -665,7 +822,10 @@ def html_diario(r: dict, consejos: list[str], mercado_txt: str, cids: list[str])
         cartera_html += _fila("En las acciones que tenés (sin vender)", _plata_signo(pf["en_acciones"]),
                               "#1a7f45" if pf["en_acciones"] >= 0 else "#c0392b")
         cartera_html += _fila("Vale hoy (si vendieras todo)", _plata(pf["valor"]))
-    graf = "".join(_img(c) for c in cids)
+    # los gráficos de la cartera van con su sección; los de ventas, con las ventas
+    de_cartera = [c for c in cids if c in ("plata", "dias")]
+    cartera_html += "".join(_img(c) for c in de_cartera)
+    graf = "".join(_img(c) for c in cids if c not in de_cartera)
     niveles = ""
     for sim, nv in r.get("niveles", []):
         extra = "".join(f" · tu objetivo {_plata(x).replace(',00', '')}" for x in nv["manual_suba"])
@@ -678,7 +838,7 @@ def html_diario(r: dict, consejos: list[str], mercado_txt: str, cids: list[str])
                     f'<span style="color:{"#1a7f45" if tono == "positivas" else "#c0392b"}">({tono})</span>: {_e(txt)}</p>'
                     for sim, tono, txt in r.get("noticias", []))
     cons = "".join(f'<p style="margin:0 0 10px 0;font-size:15px;line-height:1.5;color:#1f2937">{_e(x)}</p>' for x in consejos)
-    secciones = [("Cuánto ganó o perdió tu cartera", cartera_html),
+    secciones = [("Cuánto ganó o perdió tu cartera", cartera_html), ("Lo que tenés", tabla_posiciones(r)),
                  ("Mercado hoy", f'<div style="font-size:14px;color:#374151">{_e(mercado_txt)}</div>' if mercado_txt else ""),
                  ("Tus ventas", graf), ("Tu cuenta", cuenta), ("Noticias de lo que tenés (últimos días)", notis), ("Rango normal de esta semana", niveles), ("Consejos", cons)]
     return tarjeta_html(f"{hoy:%d/%m/%Y}", etq, monto, pos, sub, secciones,
@@ -689,7 +849,10 @@ def html_mensual(texto: str, nombre_mes: str, res: float | None, cids: list[str]
     lineas = [x for x in texto.split("\n") if x.strip() and not x.startswith(("✅", "❌", "Es un resumen", "La frase del día"))]
     sub = lineas[0] if lineas else ""
     resto = "".join(f'<p style="margin:0 0 8px 0;font-size:15px;color:#1f2937">{_e(x)}</p>' for x in lineas[1:])
+    de_cartera = [c for c in cids if c in ("plata_mes", "dias_mes")]
     return tarjeta_html(nombre_mes.capitalize(), f"Resultado de lo que vendiste en {nombre_mes} (con comisiones)",
                         _plata_signo(res) if res is not None else None, (res >= 0) if res is not None else None, sub,
-                        [("Tus ventas del mes", "".join(_img(c) for c in cids)), ("El mes en pocas palabras", resto)],
+                        [("Tu cartera en el mes", "".join(_img(c) for c in de_cartera)),
+                         ("Tus ventas del mes", "".join(_img(c) for c in cids if c not in de_cartera)),
+                         ("El mes en pocas palabras", resto)],
                         "Resumen automático con tus datos de IOL. No es una recomendación de inversión.")

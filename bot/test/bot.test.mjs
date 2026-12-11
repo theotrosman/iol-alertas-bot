@@ -9,7 +9,8 @@ import { join } from "node:path";
 
 // el bot no exporta sus funciones internas (Cloudflare no lo permite): se cargan desde una copia
 const FUNCIONES = ["plataEn", "respuestaSinIA", "lectura", "textoHistorial", "textoArgentinas", "ES_ORDEN", "ES_SALUDO",
-  "QUIERE_INVERTIR", "textoSeguidas", "datosCuenta", "crearAviso", "revisarAvisos", "textoAvisos", "causaGroq", "limpiar", "$", "pc", "atenderBoton", "otraOpcion"];
+  "QUIERE_INVERTIR", "textoSeguidas", "datosCuenta", "crearAviso", "revisarAvisos", "textoAvisos", "causaGroq", "limpiar", "$", "pc", "atenderBoton", "otraOpcion",
+  "textoRanking", "textoHoy", "textoSemana", "textoEvolucion", "ES_SEMANA", "ES_RANKING", "ES_HOY", "COMANDOS"];
 const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
 const dir = mkdtempSync(join(tmpdir(), "bot-"));
 writeFileSync(join(dir, "bot.mjs"), src + `\nexport { ${FUNCIONES.join(", ")} };\n`);
@@ -299,4 +300,50 @@ test("botón 'Sugerime otra opción': otras compras con respaldo, primero las qu
   assert.match(t, /AMD a .*no te entra ninguna/);
   const sola = await B.otraOpcion({}, "GCLA", cuenta, { ...FOTO, senales_de_compra_con_respaldo_ahora: [sen("GCLA", 1875, 5)] });
   assert.match(sola, /GCLA es la única/);
+});
+
+// ---------------------------------------------------------------- /ranking, /hoy, /semana, /evolucion
+const CUENTA_R = { disponible_para_operar: 10000, posiciones: [
+  { simbolo: "GCLA", plata_que_pusiste: 62000, cobrarias_si_vendes_ahora: 61000, ganancia_neta_pct_si_vendes_ahora: -1.6, variacion_dia_pct: -0.5 },
+  { simbolo: "AMD", plata_que_pusiste: 85000, cobrarias_si_vendes_ahora: 90000, ganancia_neta_pct_si_vendes_ahora: 5.9, variacion_dia_pct: 2 },
+] };
+
+test("/ranking: de la que más gana a la que más pierde, con peso en la cuenta y aviso de concentración", () => {
+  const t = B.textoRanking(CUENTA_R);
+  assert.ok(t.indexOf("AMD") < t.indexOf("GCLA"), t);
+  assert.match(t, /1\. 🟢 AMD: \+5,9%/);
+  assert.match(t, /56% de la cuenta/);            // 90.000 de 161.000
+  assert.match(t, /⚠️ AMD es el 56%.*GCLA es el 38%/);
+  assert.match(t, /pusiste \$147\.000 y cobrarías \$151\.000/);
+  assert.match(B.textoRanking({ posiciones: [] }), /No tenés acciones/);
+  assert.ok(B.ES_RANKING.test("cuál me gana más?") && !B.ES_RANKING.test("cómo va AMD"));
+});
+
+test("/hoy: cuánto se mueve la cartera con la variación del día", () => {
+  const t = B.textoHoy(CUENTA_R);
+  assert.match(t, /tu cartera sube/);
+  assert.ok(t.indexOf("AMD") < t.indexOf("GCLA"));
+  assert.match(t, /La que más empuja: AMD/);
+  assert.match(B.textoHoy(cuenta), /no me pasó la variación|tu cartera/);  // la cuenta de mentira no trae variación
+  assert.ok(B.ES_HOY.test("qué se movió hoy") && !B.ES_HOY.test("cómo está mi cuenta"));
+});
+
+test("/semana y /evolucion: usan lo que arma el resumen diario", () => {
+  assert.match(B.textoSemana({}), /Todavía no tengo el resumen de la semana/);
+  const s = B.textoSemana({ resumen_semanal: { fecha: "2026-12-04", titulo: "📅 Tu semana (01/12 al 04/12)", texto: "Esta semana tu cartera subió $1.500" } });
+  assert.match(s, /Tu semana/);
+  assert.match(s, /cierres hasta el 04\/12/);
+  const e = B.textoEvolucion({ resumen_diario: { fecha: "2026-12-10", cobrarias_si_vendes_todo: 252039, aportes: 255045, vs_caucion: -4355, ganancia_realizada_total: 5060, comisiones_pagadas: 5390 } });
+  assert.match(e, /Tu plata al 10\/12/);
+  assert.match(e, /Resultado: -\$3\.006/);
+  assert.match(e, /❌ Contra dejarla en caución: -\$4\.355/);
+  assert.match(B.textoEvolucion(null), /Todavía no tengo/);
+  assert.ok(B.ES_SEMANA.test("cómo vengo esta semana?") && B.ES_SEMANA.test("resumen de la semana"));
+});
+
+test("menú: los comandos nuevos están y Telegram los acepta", () => {
+  const nombres = B.COMANDOS.map(c => c.command);
+  for (const c of ["hoy", "ranking", "semana", "evolucion"]) assert.ok(nombres.includes(c), c);
+  assert.ok(B.COMANDOS.every(c => /^[a-z0-9_]{1,32}$/.test(c.command) && c.description.length <= 256));
+  assert.equal(new Set(nombres).size, nombres.length);
 });

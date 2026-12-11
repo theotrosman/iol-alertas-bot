@@ -299,7 +299,7 @@ Todo está en `config.json`; cada sección tiene una `_nota` que la explica.
 | 8:00 a 9:30, cada media hora | bot | `premercado` | Solo detecta si entró plata y te avisa qué podrías comprar en la apertura. |
 | 10:00 a 18:45, cada 15 min | bot | `normal` | Revisión completa (si el mercado está operando). |
 | 11:23 a 17:23, cada hora | GitHub | vigilante | Si no hubo revisión en la última hora, corre una. |
-| 20:30 (todos los días) | bot + GitHub de respaldo | `diario` | Resumen diario por mail (el día 1 también el mensual; los viernes, semanal por Telegram). |
+| 20:30 (todos los días) | bot + GitHub de respaldo | `diario` | Resumen diario por mail con gráficos y tabla de lo que tenés (el día 1 también el mensual, con gráficos por mail y Telegram; los viernes, semanal con gráfico por Telegram). |
 
 ### Qué pasa en una revisión `normal`
 1. Chequea la salud del bot y avisa por Telegram si algo falla.
@@ -328,8 +328,13 @@ Todo está en `config.json`; cada sección tiene una `_nota` que la explica.
 
 - **Plantillas sin IA** para casi todo: cartera (`/estado`), plata, señales (`/recomendar`), una acción (`/accion X`),
   "si meto 200usd", noticias. Solo si nada encaja contesta la IA (Groq, varios modelos con límite de tiempo).
-- **Comandos:** `/estado /recomendar /senales /accion /meto /plata /noticias /dolar /avisame /avisos /historial /salud
-  /olvidar /ayuda` (el menú de Telegram se carga solo).
+- **Comandos:** `/estado /recomendar /senales /accion /meto /plata /noticias /dolar /avisame /avisos /historial /hoy
+  /ranking /semana /evolucion /salud /olvidar /ayuda` (el menú de Telegram se carga solo).
+  - `/hoy`: cuánto se mueve hoy la cartera y cada título (variación del día de IOL), en plata y en %.
+  - `/ranking`: lo que tenés de la que más gana a la que más pierde, con su peso en la cuenta; avisa si alguna pasa el
+    tope del 20%. También con "cuál me gana más".
+  - `/semana`: el gráfico y el resumen de la semana hasta el último cierre (también "cómo vengo esta semana").
+  - `/evolucion`: el gráfico "Tu plata" (contra caución, dólar MEP e inflación) y el día por día.
 - **Botones** en las alertas: "Cómo viene / Noticias / Qué dice el sistema" y, en compras, "Sugerime otra opción".
 - **Solo te contesta a vos** (`ALLOWED_CHAT_ID`). Las rutas internas (`/diario`, `/salud?completo=1`, `/setup`) piden
   la clave (`DIARIO_CLAVE` / `WEBHOOK_SECRET`).
@@ -346,7 +351,7 @@ Todo está en `config.json`; cada sección tiene una `_nota` que la explica.
 | `ciencia_datos.py` | Los gráficos de este README (`docs/graficos/`). |
 | `modelo.py` | Descarga de historia diaria (caché y corrección de splits) y universo de acciones argentinas. |
 | `diario.py` | Resumen diario/mensual/semanal: resultado realizado (FIFO), valor de la cartera, HTML del mail. |
-| `graficos.py` | Gráficos del mail y del bot (cartera, cada acción, ventas, acumulado). |
+| `graficos.py` | Gráficos del mail y del bot: "Tu plata" (contra caución, dólar e inflación), día por día, la semana, torta de la cartera, cada acción (máx/mín, promedio de 20 ruedas), ventas (con % y días), ganancia vendida y total. Cada uno lleva debajo del título una línea con lo importante. |
 | `referencias.py` | Dólar MEP, caución, inflación: para comparar tus resultados. |
 | `noticias.py`, `balances.py` | Noticias y calendario de balances. |
 | `consejos.py`, `medicion.py`, `frases.py`, `decisiones.py` | Consejos del resumen, medición de alertas reales, frase del día, qué hiciste con cada alerta. |
