@@ -7,8 +7,12 @@ recomendaciones de qué comprar o vender.
 """
 from __future__ import annotations
 
+import logging
+
 from collections import Counter
 from datetime import date
+
+_log = logging.getLogger(__name__)
 
 
 def mercado_hoy(iol) -> dict:
@@ -20,6 +24,7 @@ def mercado_hoy(iol) -> dict:
         if vs:
             out["lideres"] = sum(vs) / len(vs)
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en consejos.py:22", exc_info=True)
         pass
     try:
         a = iol.get("/api/v2/bcba/Titulos/AL30/Cotizacion")
@@ -29,6 +34,7 @@ def mercado_hoy(iol) -> dict:
             ayer = a["cierreAnterior"] / d["cierreAnterior"]
             out["dolar"] = (hoy_ / ayer - 1) * 100
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en consejos.py:31", exc_info=True)
         pass
     try:
         s = iol.get("/api/v2/bcba/Titulos/SPY/Cotizacion")
@@ -36,6 +42,7 @@ def mercado_hoy(iol) -> dict:
             spy_pesos = s["variacion"]
             out["sp500"] = ((1 + spy_pesos / 100) / (1 + out.get("dolar", 0) / 100) - 1) * 100
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en consejos.py:38", exc_info=True)
         pass
     return out
 

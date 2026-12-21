@@ -2,9 +2,9 @@
 Resumen diario (20:30): ¿estoy ganando o perdiendo EN GENERAL?
 
 Cuentas (todo con datos reales de IOL):
-  plata que pusiste (aportes) = efectivo hoy − Σ lo que cobraste en ventas + Σ lo que pagaste en compras
-                                (comisiones incluidas). Es exacto desde que abriste la cuenta;
-                                si cobraste dividendos/rentas, quedan sumados acá (mínimo).
+  plata que pusiste (aportes) = lo puesto al arrancar el registro (config "aportes_iniciales")
+                                + depósitos − retiros anotados (registro/depositos.csv). Las diferencias
+                                de liquidación de ventas/compras NO cuentan como depósito.
   valor si vendés todo hoy    = efectivo + cada posición a la punta compradora, menos la comisión de venta
   PROFIT GENERAL              = valor si vendés todo hoy − plata que pusiste
 
@@ -16,10 +16,14 @@ Además:
 """
 from __future__ import annotations
 
+import logging
+
 import csv
 import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 BASE = Path(__file__).resolve().parent
 DATOS = BASE / "datos"
@@ -53,6 +57,7 @@ def operaciones(iol) -> list[dict]:
                 d = iol.get(f"/api/v2/operaciones/{n}")
                 cache[n] = {"aranceles": d.get("arancelesARS") or 0, "monto": d.get("montoOperacion") or o.get("montoOperado")}
             except Exception:  # noqa: BLE001
+                _log.debug("ignorado en diario.py:55", exc_info=True)
                 cache[n] = {"aranceles": 0, "monto": o.get("montoOperado")}
         if not o.get("cantidadOperada"):
             continue
@@ -145,6 +150,18 @@ def depositos_registrados() -> list[tuple[date, float]]:
     return [(date.fromisoformat(r["fecha"][:10]), float(r["monto"])) for r in csv.DictReader(p.open())]
 
 
+def aportes_reales(cfg: dict | None, por_caja: float, hasta: date | None = None) -> float:
+    """Lo que pusiste de verdad: lo que tenías puesto al arrancar el registro + los depósitos y retiros anotados.
+    Antes se calculaba con la caja (efectivo − ventas + compras), pero eso mete como "depositado" cualquier diferencia
+    de liquidación (una venta que todavía no se acreditó, una compra que todavía no se debitó, un dividendo), y la
+    ganancia daba menos de lo real. Si no hay base configurada, se usa la cuenta por caja como antes."""
+    base = (cfg or {}).get("aportes_iniciales")
+    if not base:
+        return por_caja
+    desde = date.fromisoformat(base["hasta"])
+    return float(base["monto"]) + sum(m for d, m in depositos_registrados() if desde < d <= (hasta or date.today()))
+
+
 def ops_en_pesos(ops: list[dict], ref=None, mep_hoy: float | None = None) -> list[dict]:
     """Las operaciones en dólares (comprás AL30 en pesos y vendés AL30D: el dólar MEP) se pasan a pesos al MEP
     de ese día y se cruzan con la especie en pesos. Ojo: YPFD es en pesos (nunca compraste "YPF")."""
@@ -166,6 +183,7 @@ def calcular(iol, caja: dict, cartera: list[dict], puntas: dict, k: float, ref=N
         try:
             mep_hoy = ref.mep_hoy()
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en diario.py:180", exc_info=True)
             mep_hoy = None
     ops = ops_en_pesos(operaciones(iol), ref, mep_hoy)
     lotes, ventas = fifo(ops)
@@ -175,7 +193,7 @@ def calcular(iol, caja: dict, cartera: list[dict], puntas: dict, k: float, ref=N
     dolares = caja.get("dolares") or 0.0
     dolares_pesos = dolares * mep_hoy if dolares > 0.009 and mep_hoy else 0.0
     efectivo = caja.get("efectivo", 0.0) + dolares_pesos  # pesos + dólares al MEP de hoy
-    aportes = efectivo - ventas_total + compras_total
+    aportes = aportes_reales(cfg, efectivo - ventas_total + compras_total)
 
     posiciones, valor_pos, no_realizado, costo_abierto = [], 0.0, 0.0, 0.0
     for a in cartera:
@@ -347,6 +365,7 @@ def depositos_entre(desde: date, hasta: date | None = None) -> float:
     try:
         return sum(m for d, m in depositos_registrados() if desde <= d <= (hasta or date.max))
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en diario.py:361", exc_info=True)
         return 0.0
 
 
@@ -486,6 +505,7 @@ def reconstruir_historia(iol, r: dict, k: float, ref=None) -> int:
             try:
                 serie = iol.get(f"/api/v2/bcba/Titulos/{sim}/Cotizacion/seriehistorica/{desde}/{hoy}/{aj}") or []
             except Exception:  # noqa: BLE001
+                _log.debug("ignorado en diario.py:500", exc_info=True)
                 serie = []
             if serie:
                 break
@@ -609,6 +629,8 @@ def armar_mail(r: dict, anterior: dict | None, ref=None, consejos: list[str] | N
         L.append("")
     if consejos:
         L += ["Consejos:"] + [f"• {c}" for c in consejos] + [""]
+    if r.get("piloto"):
+        L += ["🤖 PILOTO AUTOMÁTICO"] + r["piloto"] + [""]
     import frases as F
     t, autor = F.del_dia()
     L += [f"La frase del día: “{t}” — {autor}", ""]
@@ -647,7 +669,7 @@ def decisiones(ventas: list[dict], motivos: dict) -> list[str]:
 
 
 def armar_mensual(r: dict, historia: list[dict], anio: int, mes: int, motivos: dict | None = None,
-                  reglas_reales: list[str] | None = None) -> tuple[str, str, list[dict]]:
+                  reglas_reales: list[str] | None = None, proyeccion: list[str] | None = None) -> tuple[str, str, list[dict]]:
     """Resumen simple de un mes: lo que ganaste/perdiste con lo vendido, comisiones, y contra la caución."""
     nombre = MESES[mes - 1]
     del_mes = lambda f: f.year == anio and f.month == mes  # noqa: E731
@@ -693,6 +715,8 @@ def armar_mensual(r: dict, historia: list[dict], anio: int, mes: int, motivos: d
         L += [""] + ["Según por qué compraste:"] + dec
     if reglas_reales:
         L += [""] + ["Cómo vienen las reglas con plata real (alertas ya cerradas):"] + reglas_reales
+    if proyeccion:
+        L += [""] + proyeccion
     if ventas:
         dias = sum(x["dias"] for x in ventas) / len(ventas)
         L.append(f"En promedio tuviste cada acción {dias:.0f} días antes de venderla"
@@ -732,7 +756,7 @@ def tarjeta_html(fecha_txt: str, etiqueta: str, monto: str | None, positivo: boo
     for titulo, contenido in secciones:
         if not contenido:
             continue
-        cuerpo += (f'<div style="padding:18px 24px;border-top:1px solid #eef0f3">'
+        cuerpo += ('<div style="padding:18px 24px;border-top:1px solid #eef0f3">'
                    + (f'<div style="font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:#6b7280;'
                       f'font-weight:600;margin-bottom:10px">{_e(titulo)}</div>' if titulo else "")
                    + contenido + "</div>")
@@ -874,7 +898,9 @@ def html_diario(r: dict, consejos: list[str], mercado_txt: str, cids: list[str])
                     f'<span style="color:{"#1a7f45" if tono == "positivas" else "#c0392b"}">({tono})</span>: {_e(txt)}</p>'
                     for sim, tono, txt in r.get("noticias", []))
     cons = "".join(f'<p style="margin:0 0 10px 0;font-size:15px;line-height:1.5;color:#1f2937">{_e(x)}</p>' for x in consejos)
-    secciones = [("Cuánto ganó o perdió tu cartera", cartera_html), ("Lo que tenés", tabla_posiciones(r)),
+    piloto_html = "".join(f'<div style="font-size:14px;color:#374151;margin-bottom:4px">{_e(x)}</div>' for x in r.get("piloto") or [])
+    secciones = [("Cuánto ganó o perdió tu cartera", cartera_html), ("Piloto automático", piloto_html),
+                 ("Lo que tenés", tabla_posiciones(r)),
                  ("Mercado hoy", f'<div style="font-size:14px;color:#374151">{_e(mercado_txt)}</div>' if mercado_txt else ""),
                  ("Tus ventas", graf), ("Tu cuenta", cuenta), ("Noticias de lo que tenés (últimos días)", notis), ("Rango normal de esta semana", niveles), ("Consejos", cons)]
     return tarjeta_html(f"{hoy:%d/%m/%Y}", etq, monto, pos, sub, secciones,

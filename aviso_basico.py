@@ -41,7 +41,7 @@ try:
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context()) as s:
         s.login(env["SMTP_USER"], env["SMTP_PASS"])
         s.send_message(msg)
-except Exception:
+except Exception:  # noqa: BLE001 (si falla cualquier cosa al arrancar, avisa con una notificación del Mac)
     subprocess.run(["osascript", "-e", 'display notification "El programa no arranca. Revisá alertas.log" '
                     'with title "IOL alertas" sound name "Basso"'], check=False)
 marca.parent.mkdir(exist_ok=True)

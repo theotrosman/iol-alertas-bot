@@ -23,6 +23,8 @@ Uso:
 """
 from __future__ import annotations
 
+import logging
+
 import json
 import math
 import warnings
@@ -38,6 +40,8 @@ from sklearn.compose import ColumnTransformer
 from sklearn.linear_model import Lasso
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import PolynomialFeatures, StandardScaler
+
+_log = logging.getLogger(__name__)
 
 warnings.filterwarnings("ignore")
 
@@ -106,6 +110,7 @@ def bajar_historia(iol, simbolos: list[str], dias: int = 1100) -> pd.DataFrame:
             if not datos:  # los CEDEARs no tienen serie ajustada: uso la sin ajustar y corrijo splits abajo
                 datos = iol.get(f"/api/v2/bcba/Titulos/{sim}/Cotizacion/seriehistorica/{desde}/{hasta}/sinAjustar") or []
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en modelo.py:108", exc_info=True)
             fallidos.append(sim)
             continue
         for d in datos:

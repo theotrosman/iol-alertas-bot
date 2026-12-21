@@ -1,0 +1,31 @@
+# Prende o apaga el "no molestar" del bot sin escribirle (lo mismo que /nomolestar on · /nomolestar off).
+name: No molestar
+on:
+  workflow_dispatch:
+    inputs:
+      estado:
+        description: "on u off"
+        required: true
+        default: "on"
+jobs:
+  cambiar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Avisar al bot
+        env:
+          DIARIO_CLAVE: ${{ secrets.DIARIO_CLAVE }}
+          BOT_URL: ${{ vars.BOT_URL }}
+          ESTADO: ${{ inputs.estado }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          url = os.environ.get("BOT_URL") or json.load(open("config.json"))["bot_url"]
+          activo = os.environ["ESTADO"].strip().lower() in ("on", "si", "sí", "true", "1")
+          req = urllib.request.Request(f"{url}/nomolestar", data=json.dumps({"activo": activo}).encode(), method="POST",
+                                       headers={"X-Clave": os.environ["DIARIO_CLAVE"], "Content-Type": "application/json",
+                                                "User-Agent": "iol-alertas"})
+          r = json.load(urllib.request.urlopen(req, timeout=20))
+          print("No molestar:", "activado" if r["activo"] else "desactivado")
+          assert r["activo"] == activo
+          PY

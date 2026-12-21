@@ -8,9 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // el bot no exporta sus funciones internas (Cloudflare no lo permite): se cargan desde una copia
-const FUNCIONES = ["plataEn", "respuestaSinIA", "lectura", "textoHistorial", "textoArgentinas", "ES_ORDEN", "ES_SALUDO",
+const FUNCIONES = ["plataEn", "preguntarIA", "ES_OPINION", "datosParaOpinar", "respuestaSinIA", "lectura", "textoHistorial", "textoArgentinas", "ES_ORDEN", "ES_SALUDO",
   "QUIERE_INVERTIR", "textoSeguidas", "datosCuenta", "crearAviso", "revisarAvisos", "textoAvisos", "causaGroq", "limpiar", "$", "pc", "atenderBoton", "otraOpcion",
-  "textoRanking", "textoHoy", "textoSemana", "textoEvolucion", "ES_SEMANA", "ES_RANKING", "ES_HOY", "COMANDOS"];
+  "textoRanking", "textoHoy", "textoSemana", "textoEvolucion", "ES_SEMANA", "ES_RANKING", "ES_HOY", "COMANDOS",
+  "atenderPiloto", "textoPiloto", "fechaProgramada", "noMolestar", "atender", "gananciaEntre", "resumenPendientes", "atenderWallet", "ES_PAUSA", "ES_SEGUIR", "ES_NO_OPERAR", "entenderPedido"];
 const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
 const dir = mkdtempSync(join(tmpdir(), "bot-"));
 writeFileSync(join(dir, "bot.mjs"), src + `\nexport { ${FUNCIONES.join(", ")} };\n`);
@@ -348,4 +349,309 @@ test("menú: los comandos nuevos están y Telegram los acepta", () => {
   for (const c of ["hoy", "ranking", "semana", "evolucion"]) assert.ok(nombres.includes(c), c);
   assert.ok(B.COMANDOS.every(c => /^[a-z0-9_]{1,32}$/.test(c.command) && c.description.length <= 256));
   assert.equal(new Set(nombres).size, nombres.length);
+});
+
+
+test("piloto: pausa, no compres, pedido con confirmación y pasar a real solo con la API validada", async () => {
+  const kv = new Map();
+  const env = { ALLOWED_CHAT_ID: "1", MEMORIA: { get: async (k, t) => kv.has(k) ? (t === "json" ? JSON.parse(kv.get(k)) : kv.get(k)) : null,
+    put: async (k, v) => kv.set(k, v), delete: async k => kv.delete(k),
+    list: async ({ prefix }) => ({ keys: [...kv.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })), list_complete: true }) } };
+  const enviados = [];
+  const fetchOriginal = globalThis.fetch;
+  globalThis.fetch = async (url, op) => {
+    if (String(url).includes("api.telegram.org")) { enviados.push(JSON.parse(op.body)); return { json: async () => ({ ok: true, result: {} }) }; }
+    if (String(url).includes("api.github.com")) return { ok: true, json: async () => ({ ...FOTO, piloto: { simulado: { efectivo: 100000, valor: 400000, posiciones: {} } } }) };
+    return fetchOriginal(url, op);
+  };
+  const ultimo = () => enviados[enviados.length - 1].text || "";
+  const control = () => JSON.parse(kv.get("piloto:control"));
+  try {
+    assert.ok(B.ES_PAUSA.test("pausá el piloto") && B.ES_PAUSA.test("/pausar") && !B.ES_PAUSA.test("para qué sirve AMD"));
+    await B.atenderPiloto(env, "1", "/pausar");
+    assert.equal(control().pausado, true);
+    await B.atenderPiloto(env, "1", "/seguir");
+    assert.equal(control().pausado, false);
+    await B.atenderPiloto(env, "1", "no compres amd");
+    assert.deepEqual(control().no_comprar, ["AMD"]);
+    assert.match(ultimo(), /no va a comprar AMD/);
+    await B.atenderPiloto(env, "1", "ya podés comprar AMD");
+    assert.deepEqual(control().no_comprar, []);
+    // pedido: primero pide confirmación, recién con el botón queda anotado
+    env.GITHUB_TOKEN = "g"; env.GITHUB_REPO = "x/y";  // la foto: simulación con $100.000 de efectivo
+    await B.atenderPiloto(env, "1", "/compra GCLA 50000");
+    assert.match(ultimo(), /Comprar 26 GCLA a ~\$1\.875.*en la simulación[\s\S]*¿Confirmás\?/);
+    assert.ok(!kv.has("piloto:pedidos"));
+    const id = enviados[enviados.length - 1].reply_markup.inline_keyboard[0][0].callback_data;
+    await B.atenderBoton({ id: "q", data: id, message: { chat: { id: 1 }, message_id: 7, text: "x" } }, env);
+    assert.equal(JSON.parse(kv.get("piloto:pedidos"))[0].simbolo, "GCLA");
+    assert.equal(JSON.parse(kv.get("piloto:pedidos"))[0].monto, 50000);
+    await B.atenderPiloto(env, "1", "/compra MUU 50000");
+    assert.match(ultimo(), /No encontré MUU en IOL/, "un ticker que no existe no se anota");
+    delete env.GITHUB_TOKEN;
+    // a real: sin la API de órdenes validada no deja
+    await B.atenderPiloto(env, "1", "/piloto real");
+    assert.match(ultimo(), /Todavía no puedo pasar a real/);
+    assert.notEqual(control().modo, "real");
+    assert.match(B.textoPiloto({ modo: "simulado", pausado: false, no_comprar: [], no_vender: ["VALE"] },
+      { piloto: { simulado: { desde: "2026-12-11", capital_inicial: 200000, valor: 203000, efectivo: 1000, resultado_pct: 1.5, posiciones: {} },
+        entrenamiento: { desde: "2025-01-17", hasta: "2026-11-27", capital: 1000000, final: 1733801, resultado_pct: 73.4, operaciones: 123,
+          promedio_pct: 7.5, peor_caida_pct: -20.3, abiertas_perdiendo: ["T", "NKE"] } } }),
+      /SIMULADO[\s\S]*\+1,5%[\s\S]*Entrenado con el pasado \(2025-01 a 2026-11[\s\S]*\+73,4%[\s\S]*No vende: VALE/);
+  } finally { globalThis.fetch = fetchOriginal; }
+});
+
+
+test("piloto: programar el arranque real para el lunes, confirmado con botón", async () => {
+  // viernes 11/12/2026 a las 20 hs de Argentina
+  const vie = new Date("2026-12-11T23:00:00Z");
+  assert.equal(B.fechaProgramada("lunes", vie), "2026-12-14");
+  assert.equal(B.fechaProgramada("14/12", vie), "2026-12-14");
+  assert.equal(B.fechaProgramada("mañana", vie), "2026-12-12");
+  assert.equal(B.fechaProgramada("domingo", vie), null);
+  const kv = new Map();
+  const env = { ALLOWED_CHAT_ID: "1", MEMORIA: { get: async (k, t) => kv.has(k) ? (t === "json" ? JSON.parse(kv.get(k)) : kv.get(k)) : null,
+    put: async (k, v) => kv.set(k, v), delete: async k => kv.delete(k) } };
+  const enviados = [];
+  const fetchOriginal = globalThis.fetch;
+  globalThis.fetch = async (url, op) => {
+    if (String(url).includes("api.telegram.org")) { enviados.push(JSON.parse(op.body)); return { json: async () => ({ ok: true, result: {} }) }; }
+    return fetchOriginal(url, op);
+  };
+  try {
+    await B.atenderPiloto(env, "1", "/piloto real lunes");
+    const m = enviados[enviados.length - 1];
+    assert.match(m.text, /podés perder plata/);
+    assert.ok(!kv.has("piloto:control"), "sin tocar el botón no se programa nada");
+    await B.atenderBoton({ id: "q", data: m.reply_markup.inline_keyboard[0][0].callback_data, message: { chat: { id: 1 }, message_id: 3, text: "x" } }, env);
+    const c = JSON.parse(kv.get("piloto:control"));
+    assert.match(c.real_desde, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(c.modo, "simulado", "hasta ese día sigue en simulado");
+    await B.atenderPiloto(env, "1", "/piloto simulado");
+    assert.equal(JSON.parse(kv.get("piloto:control")).real_desde, null, "/piloto simulado cancela lo programado");
+  } finally { globalThis.fetch = fetchOriginal; }
+});
+
+
+test("/nomolestar on y off: frena lo que el bot manda solo, pero contesta si le escribís", async () => {
+  const kv = new Map();
+  const env = { ALLOWED_CHAT_ID: "1", MEMORIA: { get: async (k, t) => kv.has(k) ? (t === "json" ? JSON.parse(kv.get(k)) : kv.get(k)) : null,
+    put: async (k, v) => kv.set(k, v), delete: async k => kv.delete(k),
+    list: async ({ prefix }) => ({ keys: [...kv.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })), list_complete: true }) } };
+  const enviados = [];
+  const fetchOriginal = globalThis.fetch;
+  globalThis.fetch = async (url, op) => {
+    if (String(url).includes("api.telegram.org")) { enviados.push(JSON.parse(op.body)); return { json: async () => ({ ok: true, result: {} }) }; }
+    return fetchOriginal(url, op);
+  };
+  try {
+    const mod = await import(join(dir, "bot.mjs"));
+    const atender = (t, id) => B.atender({ update_id: id, message: { chat: { id: 1 }, text: t } }, env);
+    await atender("/nomolestar on", 901);
+    assert.equal(await B.noMolestar(env), true);
+    assert.match(enviados[enviados.length - 1].text, /No molestar activado[\s\S]*ni por mail[\s\S]*\/nomolestar off/);
+    // GitHub guarda lo que no te manda
+    const guardar = t => mod.default.fetch(new Request("https://bot/nomolestar/guardar", { method: "POST",
+      headers: { "X-Clave": "s", "Content-Type": "application/json" }, body: JSON.stringify({ texto: t }) }), { ...env, WEBHOOK_SECRET: "s" }, {});
+    await guardar("🤖 Piloto: mandé la orden — compré 3 AMD a $10.000\nmás detalle");
+    await guardar("🟢 [COMPRA] Comprar MU a $3.000\ndetalle");
+    await atender("/nomolestar off", 902);
+    assert.equal(await B.noMolestar(env), false);
+    const res = enviados[enviados.length - 1].text;
+    assert.match(res, /Volví[\s\S]*El piloto compró 3 AMD[\s\S]*Señales del sistema: compra en MU/);
+    assert.doesNotMatch(res, /más detalle/);
+    assert.equal(enviados.filter(e => /Volví/.test(e.text || "")).length, 1, "un solo mensaje");
+    assert.ok(res.split("\n").length <= 8, "corto");
+    assert.ok(!kv.has("nomolestar:pendientes"), "al volver se vacía");
+    await atender("/nomolestar", 903);
+    assert.equal(await B.noMolestar(env), true, "/nomolestar solo también lo activa");
+    // con no molestar, los avisos de precio no se revisan (quedan guardados para después)
+    await B.crearAviso(env, "AMD", "70000");
+    const n = enviados.length;
+    await B.revisarAvisos(env);
+    assert.equal(enviados.length, n);
+    assert.match(await B.textoAvisos(env), /AMD/);
+    // la clave para GitHub: lo puede leer y cambiar con DIARIO_CLAVE
+    const r = await mod.default.fetch(new Request("https://bot/nomolestar", { headers: { "X-Clave": "s" } }), { ...env, WEBHOOK_SECRET: "s" }, {});
+    assert.equal((await r.json()).activo, true);
+  } finally { globalThis.fetch = fetchOriginal; }
+});
+
+
+test("no molestar: el resumen dice cuánto ganaste en pesos y dólares, sin contar depósitos", () => {
+  const a = { valor: 1000000, aportes: 900000, mep: 1000 }, b = { valor: 1250000, aportes: 1100000, mep: 1100 };
+  const g = B.gananciaEntre(a, b);
+  assert.equal(g.pesos, 50000, "subió 250 mil pero 200 mil fueron depósito");
+  assert.equal(Math.round(g.usd), Math.round(1250000 / 1100 - 1000 - 200000 / 1100));
+  const t = B.resumenPendientes([{ fecha: "2026-12-14T15:00:00Z", texto: "🤖 Piloto: mandé la orden — compré 3 AMD a $10.000" }],
+    "2026-12-11T23:58:00Z", g);
+  assert.match(t, /💰 Ganaste \+\$50\.000 \(\+5,0%\) · en dólares [+-]US\$[\d.]+ \(sin contar los \$200\.000 que depositaste\)/);
+  assert.match(B.resumenPendientes([], null, B.gananciaEntre(a, { ...a, valor: 950000 })), /📉 Perdiste -\$50\.000/);
+  assert.doesNotMatch(B.resumenPendientes([], null, null), /Ganaste|Perdiste/, "sin foto inicial no inventa números");
+});
+
+
+test("billetera: firma obligatoria, contraseña y PIN dan la llave, y 3 fallos por hora bloquean", async () => {
+  const { webcrypto: C } = await import("node:crypto");
+  const kp = await C.subtle.generateKey({ name: "RSA-PSS", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+  const b64 = u => Buffer.from(u).toString("base64");
+  const kv = new Map();
+  const env = { WALLET_PUBLICA: b64(await C.subtle.exportKey("spki", kp.publicKey)),
+    MEMORIA: { get: async (k, t) => kv.has(k) ? (t === "json" ? JSON.parse(kv.get(k)) : kv.get(k)) : null,
+               put: async (k, v) => kv.set(k, v), delete: async k => kv.delete(k) } };
+  const h = async (sal, txt) => Buffer.from(await C.subtle.digest("SHA-256", Buffer.concat([sal, Buffer.from(txt)]))).toString("hex");
+  const s1 = Buffer.from("sal-uno-16bytes!"), s2 = Buffer.from("sal-dos-16bytes!");
+  const datos = JSON.stringify({ k: "LLAVE", clave_sal: b64(s1), clave_hash: await h(s1, "USUARIO\nclave buena"),
+    pin_sal: b64(s2), pin_hash: await h(s2, "123456"), fecha: new Date().toISOString() });
+  const firma = b64(await C.subtle.sign({ name: "RSA-PSS", saltLength: 32 }, kp.privateKey, Buffer.from(datos)));
+  const pedir = (ruta, body) => B.atenderWallet(new Request("https://x" + ruta, { method: "POST", body: JSON.stringify(body) }), env, new URL("https://x" + ruta));
+  assert.equal((await pedir("/wallet/registrar", { datos, firma: b64(Buffer.from("trucha")) })).status, 403, "sin la firma no registra");
+  assert.equal((await pedir("/wallet/registrar", { datos, firma })).status, 200);
+  assert.equal((await (await pedir("/wallet/entrar", { usuario: "USUARIO", clave: "clave buena" })).json()).k, "LLAVE");
+  assert.equal((await (await pedir("/wallet/entrar", { pin: "123456" })).json()).k, "LLAVE");
+  for (const quedan of [2, 1, 0]) assert.equal((await (await pedir("/wallet/entrar", { pin: "000000" })).json()).quedan, quedan);
+  const r = await pedir("/wallet/entrar", { pin: "123456" });
+  assert.equal(r.status, 429, "bloqueado aunque ahora ponga el PIN bueno");
+  assert.ok((await r.json()).espera_min > 0);
+  const j = await (await pedir("/wallet/entrar", { usuario: "USUARIO", clave: "clave buena" })).json();
+  assert.equal(j.k, "LLAVE", "la contraseña tiene su propio límite");
+  // manejar el piloto desde la página: solo con una sesión válida, y "real" pide confirmación y la API de IOL probada
+  assert.equal(j.piloto.modo, "simulado");
+  assert.equal((await pedir("/wallet/piloto", { sesion: "f".repeat(48), accion: "apagado" })).status, 401, "sin sesión no toca nada");
+  assert.equal((await (await pedir("/wallet/piloto", { sesion: j.sesion, accion: "pausar" })).json()).piloto.pausado, true);
+  assert.equal((await (await pedir("/wallet/piloto", { sesion: j.sesion, accion: "seguir" })).json()).piloto.pausado, false);
+  assert.equal((await pedir("/wallet/piloto", { sesion: j.sesion, accion: "real" })).status, 400, "real sin confirmar no pasa");
+  assert.equal((await pedir("/wallet/piloto", { sesion: j.sesion, accion: "real", confirmo: true })).status, 409, "real sin la API probada no pasa");
+  assert.equal((await (await pedir("/wallet/piloto", { sesion: j.sesion, accion: "apagado" })).json()).piloto.modo, "apagado");
+  assert.equal(JSON.parse(kv.get("piloto:control")).modo, "apagado", "se guarda donde lo lee el piloto real");
+});
+
+test("modo opinión: detecta el pedido, le pasa a la IA todos los datos y deja una respuesta larga", async () => {
+  for (const q of ["qué opinás de VALE?", "dame tu opinión del piloto", "por qué viene perdiendo el piloto?",
+                   "conviene comprar NVDA?", "analizame la cartera", "qué harías con la plata?"]) assert.match(q, B.ES_OPINION, q);
+  for (const q of ["cómo vengo", "cuánta plata tengo", "noticias de VALE"]) assert.doesNotMatch(q, B.ES_OPINION, q);
+
+  const foto = { ...FOTO, cuenta_ahora: { aportes: 273887, valor_total: 261361, profit: -12525, realizado: 5060, comisiones: 5477 },
+    medicion: ["Alertas de compra: 27 (0 cerradas, 27 abiertas). Ganadoras: 0 de 27.", "Detalle:", "   15/12 PBR abierta -1,7%"],
+    piloto: { modo: "real", compras_frenadas: 80.9, hoy: [], validacion: { intocable_desde: "2026-04-28",
+      intocable: { sistema: { n: 580, media_pct: -0.23, ganadoras_pct: 51.4 }, todas: { n: 1964, media_pct: -0.99 } } } } };
+  const d = B.datosParaOpinar(foto);
+  assert.equal(d.tu_cuenta_desde_que_empezaste.resultado_total, "-$12.525");
+  assert.equal(d.prueba_ciega_de_las_senales.senales_del_sistema.n, 580);
+  assert.deepEqual(d.alertas_reales_hasta_hoy, ["Alertas de compra: 27 (0 cerradas, 27 abiertas). Ganadoras: 0 de 27."]);
+
+  const fetchOriginal = globalThis.fetch;
+  let enviado;
+  globalThis.fetch = async (url, op) => {
+    if (String(url).includes("api.groq.com")) {
+      enviado = JSON.parse(op.body);
+      const parrafos = ["Uno.", "Dos.", "Tres.", "Cuatro.", "Cinco.", "Mi lectura: esperá."];
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify({ parrafos, imagen: "ninguna" }) } }] }) };
+    }
+    return fetchOriginal(url, op);
+  };
+  try {
+    const r = await B.preguntarIA({ GROQ_API_KEY: "x" }, cuenta, foto, [], "qué opinás del piloto?", { opinion: true });
+    assert.equal(r.texto.split("\n\n").length, 6, "en modo opinión no se corta a 3 párrafos");
+    const sys = enviado.messages.filter(m => m.role === "system").map(m => m.content).join("\n");
+    assert.match(sys, /MODO OPINIÓN/);
+    assert.match(sys, /prueba_ciega_de_las_senales/);
+    assert.ok(enviado.max_tokens > 900);
+    const corta = await B.preguntarIA({ GROQ_API_KEY: "x" }, cuenta, foto, [], "cuánto tengo en VALE?");
+    assert.equal(corta.texto.split("\n\n").length, 3, "lo normal sigue corto");
+  } finally { globalThis.fetch = fetchOriginal; }
+});
+
+
+test("piloto por el chat: entiende órdenes y preferencias en criollo, y las preguntas no son órdenes", () => {
+  const E = B.entenderPedido;
+  assert.deepEqual(E("/piloto compra xrox"), { tipo: "orden", lado: "compra", simbolo: "XROX", monto: null, cantidad: null, proporcion: null });
+  assert.equal(E("comprá XROX").simbolo, "XROX");
+  assert.equal(E("comprá AMD 50 lucas").monto, 50000);
+  assert.equal(E("/compra AMD 50000").monto, 50000);
+  assert.equal(E("comprá 10 GGAL").cantidad, 10);
+  assert.equal(E("poné más plata en GCLA").simbolo, "GCLA");
+  assert.equal(E("poné más plata en GCLA").lado, "compra");
+  const v = E("vendé la mitad de YPFD");
+  assert.equal(v.lado, "venta"); assert.equal(v.simbolo, "YPFD"); assert.equal(v.proporcion, 0.5);
+  assert.equal(E("vendé 5 VALE").cantidad, 5);
+  assert.equal(E("/vende VALE 5").cantidad, 5);
+  assert.equal(E("vendé 30% de AMD").proporcion, 0.3);
+  assert.equal(E("vendé todas las GCLA").proporcion, null, "todas = sin cantidad");
+  assert.deepEqual(E("no compres más CEDEARs"), { tipo: "grupo", grupo: "cedears", accion: "evitar" });
+  assert.deepEqual(E("comprá también acciones argentinas"), { tipo: "grupo", grupo: "acciones", accion: "incluir" });
+  assert.deepEqual(E("ya podés comprar cedears"), { tipo: "grupo", grupo: "cedears", accion: "permitir" });
+  assert.deepEqual(E("pausate hasta el lunes"), { tipo: "pausa_hasta", dia: "lunes" });
+  assert.deepEqual(E("no más de 10% en AMD"), { tipo: "tope", simbolo: "AMD", pct: 10 });
+  assert.deepEqual(E("sacá el tope de AMD"), { tipo: "tope", simbolo: "AMD", pct: null });
+  for (const q of ["compro XROX?", "¿vendo YPFD?", "conviene vender GCLA", "vende mis acciones", "qué opinás de comprar AMD", "no compres amd", "hola"])
+    assert.equal(E(q), null, q);
+});
+
+test("piloto por el chat: /piloto compra xrox confirma con precio y, si pisa una regla, lo avisa; las preferencias quedan guardadas", async () => {
+  const kv = new Map();
+  const env = { ALLOWED_CHAT_ID: "1", GITHUB_TOKEN: "g", GITHUB_REPO: "x/y",
+    MEMORIA: { get: async (k, t) => kv.has(k) ? (t === "json" ? JSON.parse(kv.get(k)) : kv.get(k)) : null,
+      put: async (k, v) => kv.set(k, v), delete: async k => kv.delete(k) } };
+  const enviados = [];
+  const fetchOriginal = globalThis.fetch;
+  PRECIOS.XROX = 906;
+  const foto = { ...FOTO, piloto: { simulado: { efectivo: 50000, valor: 120000, posiciones: { XROX: { cantidad: 11, ppc: 1138 }, GCLA: { cantidad: 10, ppc: 1500 } } } } };
+  globalThis.fetch = async (url, op) => {
+    if (String(url).includes("api.telegram.org")) { enviados.push(JSON.parse(op.body)); return { json: async () => ({ ok: true, result: {} }) }; }
+    if (String(url).includes("api.github.com")) return { ok: true, json: async () => foto };
+    return fetchOriginal(url, op);
+  };
+  const ultimo = () => enviados[enviados.length - 1];
+  const tocar = async (m, i = 0) => B.atenderBoton({ id: "q", data: m.reply_markup.inline_keyboard[0][i].callback_data,
+    message: { chat: { id: 1 }, message_id: 9, text: "x" } }, env);
+  try {
+    // compra sin monto: elige lo que entra hasta el tope (15% de 120.000 menos lo que ya tiene), y dice que promedia
+    await B.atender({ update_id: 7701, message: { chat: { id: 1 }, text: "/piloto compra xrox" } }, env);
+    let m = ultimo();
+    assert.match(m.text, /Entendí: comprar XROX/);
+    assert.match(m.text, /Comprar \d+ XROX a ~\$906 c\/u.*en la simulación/);
+    assert.match(m.text, /promediar a la baja/);
+    assert.equal(m.reply_markup.inline_keyboard[0][0].text, "✅ Sí, hacelo");
+    assert.ok(!kv.has("piloto:pedidos"), "sin tocar el botón no se anota");
+    await tocar(m);
+    const ped = JSON.parse(kv.get("piloto:pedidos"))[0];
+    assert.equal(ped.simbolo, "XROX"); assert.equal(ped.modo, "simulado"); assert.equal(ped.precio_ref, 906);
+    assert.ok(ped.monto > 5000 && ped.monto <= 120000 * 0.15, ped.monto);
+    // la frase libre equivalente hace lo mismo
+    await B.atender({ update_id: 7702, message: { chat: { id: 1 }, text: "comprá XROX" } }, env);
+    assert.match(ultimo().text, /Entendí: comprar XROX/);
+    // venta en pérdida: lo avisa, el botón dice "igual" y el pedido lleva que aceptaste vender perdiendo
+    await B.atender({ update_id: 7703, message: { chat: { id: 1 }, text: "vendé la mitad de XROX" } }, env);
+    m = ultimo();
+    assert.match(m.text, /Vender 5 de tus 11 XROX/);
+    assert.match(m.text, /PÉRDIDA/);
+    assert.equal(m.reply_markup.inline_keyboard[0][0].text, "⚠️ Sí, igual hacelo");
+    await tocar(m);
+    const v = JSON.parse(kv.get("piloto:pedidos"))[1];
+    assert.equal(v.proporcion, 0.5); assert.deepEqual(v.acepta, ["perdida"]);
+    // cancelar no anota nada
+    await B.atender({ update_id: 7704, message: { chat: { id: 1 }, text: "vendé GCLA" } }, env);
+    await tocar(ultimo(), 1);
+    assert.equal(JSON.parse(kv.get("piloto:pedidos")).length, 2);
+    // no tenés: no hay nada que confirmar
+    await B.atender({ update_id: 7705, message: { chat: { id: 1 }, text: "vendé AMD" } }, env);
+    assert.match(ultimo().text, /No tenés AMD/); assert.ok(!ultimo().reply_markup);
+    // preferencias: quedan en el control que lee el piloto
+    await B.atender({ update_id: 7706, message: { chat: { id: 1 }, text: "no compres más CEDEARs" } }, env);
+    await B.atender({ update_id: 7707, message: { chat: { id: 1 }, text: "no más de 10% en GCLA" } }, env);
+    await B.atender({ update_id: 7708, message: { chat: { id: 1 }, text: "pausate hasta el lunes" } }, env);
+    await B.atender({ update_id: 7709, message: { chat: { id: 1 }, text: "comprá también acciones argentinas" } }, env);
+    assert.match(ultimo().text, /mejores reglas aunque no pasaron el backtest estricto/);
+    const c = JSON.parse(kv.get("piloto:control"));
+    assert.deepEqual(c.evitar_grupos, ["cedears"]); assert.deepEqual(c.incluir_grupos, ["acciones"]);
+    assert.deepEqual(c.topes, { GCLA: 10 }); assert.match(c.pausado_hasta, /^\d{4}-\d{2}-\d{2}$/);
+    // comprar un CEDEAR que le dijiste que no: lo avisa
+    PRECIOS.KO = 2000;
+    foto.estado_universo = { ...FOTO.estado_universo, KO: { grupo: "cedears" } };
+    await B.atender({ update_id: 7710, message: { chat: { id: 1 }, text: "comprá KO 10 lucas" } }, env);
+    assert.match(ultimo().text, /no compre CEDEARs/); assert.match(ultimo().text, /pausado/);
+    await B.atender({ update_id: 7711, message: { chat: { id: 1 }, text: "/seguir" } }, env);
+    assert.equal(JSON.parse(kv.get("piloto:control")).pausado_hasta, null);
+  } finally { globalThis.fetch = fetchOriginal; delete PRECIOS.XROX; delete PRECIOS.KO; }
 });

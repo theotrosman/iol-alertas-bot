@@ -2,6 +2,7 @@ numpy==2.0.2
 pandas==2.3.3
 scipy==1.13.1
 scikit-learn==1.6.1
-joblib
-tzdata
+joblib==1.5.3
+tzdata==2026.6
 matplotlib==3.9.4
+cryptography==51.0.1

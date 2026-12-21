@@ -112,6 +112,7 @@ jobs:
           if [ -f bot_estado.json ]; then
             T=$(mktemp -d); cp bot_estado.json "$T/estado.json"
             if [ -d bot_imgs ]; then mkdir -p "$T/imgs" && cp bot_imgs/*.png "$T/imgs/" 2>/dev/null || true; fi
+            echo '{"git": {"deploymentEnabled": false}}' > "$T/vercel.json"  # esta rama son datos, no la página: que Vercel no la despliegue
             cd "$T"
             git init -q && git checkout -q -b bot-estado && git add -A
             git -c user.name=iol-alertas-bot -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "estado"
@@ -121,11 +122,16 @@ jobs:
       # el registro de alertas se guarda en el repo (así no se pierde aunque se borre el caché)
       - name: Guardar registro de alertas
         if: always()
+        env:
+          DIARIO_CLAVE: ${{ secrets.DIARIO_CLAVE }}
+          BOT_URL: ${{ vars.BOT_URL }}
         run: |
-          if [ -n "$(git status --porcelain registro)" ]; then
+          # la billetera web (wallet/): sin wallet/llave.json no hace nada (ver README → Billetera web)
+          python wallet.py || echo "Billetera: no se pudo actualizar (sigo igual)"
+          if [ -n "$(git status --porcelain registro wallet)" ]; then
             git config user.name "iol-alertas-bot"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add registro
+            git add registro wallet
             git commit -m "Registro de alertas $(date +%F_%H:%M)"
             git pull --rebase -q && git push -q
           fi

@@ -6,6 +6,9 @@ workers_dev = true
 [vars]
 # tu repo PRIVADO con el sistema (usuario/repo). Al publicar desde GitHub Actions se completa solo.
 GITHUB_REPO = "TU_USUARIO/iol-alertas"
+# llave pública de la billetera web (wallet/llave.json → "publica"): solo sirve para verificar que el registro viene
+# de wallet.py. Al publicar con bot/configurar.sh o desde GitHub Actions se completa sola si existe wallet/llave.json.
+# WALLET_PUBLICA = "..."
 
 # memoria corta de la conversación (se crea con: npx wrangler kv namespace create MEMORIA)
 # bot/configurar.sh la crea y completa sola; en GitHub Actions se toma de la variable KV_MEMORIA_ID.

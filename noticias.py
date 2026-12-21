@@ -6,14 +6,18 @@ a +1 (muy positivo) según palabras que aparecen en los titulares.
 """
 from __future__ import annotations
 
+import logging
+
 import json
 import re
 from pathlib import Path
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from email.utils import parsedate_to_datetime
+
+_log = logging.getLogger(__name__)
 
 UA = {"User-Agent": "Mozilla/5.0 iol-alertas"}
 
@@ -118,9 +122,10 @@ def buscar(simbolo: str, descripcion: str = "", dias: int = 4, maximo: int = 8,
         with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as r:
             raiz = ET.fromstring(r.read())
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en noticias.py:120", exc_info=True)
         return {"puntaje": 0.0, "n": 0, "titulares": [], "error": True}
 
-    limite = datetime.now(timezone.utc) - timedelta(days=dias)
+    limite = datetime.now(UTC) - timedelta(days=dias)
     titulares = []
     for item in raiz.iter("item"):
         titulo = (item.findtext("title") or "").strip()
@@ -130,6 +135,7 @@ def buscar(simbolo: str, descripcion: str = "", dias: int = 4, maximo: int = 8,
         try:
             fecha = parsedate_to_datetime(item.findtext("pubDate") or "")
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en noticias.py:132", exc_info=True)
             fecha = None
         if fecha and fecha < limite:
             continue
@@ -224,6 +230,7 @@ def analizar_con_ia(simbolo: str, empresa: str, titulares: list[dict], idioma: s
             CACHE_IA.write_text(json.dumps(dict(list(cache.items())[-300:])))
             return res
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en noticias.py:226", exc_info=True)
             continue
     return None
 
@@ -254,6 +261,7 @@ def explicar_alerta(datos: dict) -> str | None:
             if t:
                 return t
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en noticias.py:256", exc_info=True)
             continue
     return None
 

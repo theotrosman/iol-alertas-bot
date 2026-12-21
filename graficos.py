@@ -3,7 +3,7 @@ Gráficos para el mail diario (imágenes PNG que van adentro del mail, sin ningu
 
   1. "Tu plata": lo que vale tu cuenta si vendés todo vs. lo que pusiste (zona verde/roja), y qué tendrías
      con esa misma plata en caución, en dólar MEP o al ritmo de la inflación.
-  2. "Ganancia": barras con lo vendido (acumulado) y una línea con la ganancia total (vendido + lo que tenés).
+  2. "Ganancia": barras con lo vendido (acumulado) y una línea con la ganancia total (ya incluye lo vendido).
   3. "Día por día": cuánto subió o bajó la cartera cada día, sin contar depósitos (semanal y mensual).
   4. "Tu semana": el día a día de la semana y cómo viene cada cosa que tenés (va por Telegram los viernes).
   5. Cada venta, cada acción (precio, tu compra, máximo/mínimo, promedio de 20 ruedas) y la torta de la cartera.
@@ -17,7 +17,6 @@ from datetime import date, timedelta
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.dates as mdates  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.ticker import FuncFormatter  # noqa: E402
 
@@ -301,7 +300,7 @@ def grafico_profit(filas: list[dict], titulo: str = "Ganancia: lo vendido y el t
     barras = ax.bar(f, p, color=[VERDE if v >= 0 else ROJO for v in p], width=0.6, alpha=0.75, label="Lo vendido (acumulado)")
     if sum(t is not None for t in tot) >= 2:
         ax.plot(f, [t if t is not None else float("nan") for t in tot], color=AZUL, lw=2, marker="o",
-                ms=3 if len(f) < 40 else 0, label="Ganancia total (vendido + lo que tenés)", zorder=4)
+                ms=3 if len(f) < 40 else 0, label="Ganancia total (ya incluye lo vendido)", zorder=4)
     ax.axhline(0, color="#999", lw=0.8)
     pocos = len(p) <= 12
     for i, (b, v) in enumerate(zip(barras, p)):

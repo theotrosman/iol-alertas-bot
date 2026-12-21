@@ -13,11 +13,14 @@ Uso principal:
 """
 from __future__ import annotations
 
+import logging
+
 import json
-import math
 import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 BASE = Path(__file__).resolve().parent
 DATOS = BASE / "datos"
@@ -39,6 +42,7 @@ def _cache(nombre: str, url: str, horas: int = 12):
         p.write_text(json.dumps(datos))
         return datos
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en referencias.py:40", exc_info=True)
         return json.loads(p.read_text()) if p.exists() else []
 
 
@@ -70,6 +74,7 @@ class Referencias:
             (DATOS / "caucion.json").write_text(json.dumps(self.caucion_hist, indent=0))
             return float(tna)
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en referencias.py:71", exc_info=True)
             return None
 
     def tna_en(self, dia: date) -> float | None:
@@ -115,6 +120,7 @@ class Referencias:
                 if p.get("ultimoPrecio") and d.get("ultimoPrecio"):
                     return p["ultimoPrecio"] / d["ultimoPrecio"]
             except Exception:  # noqa: BLE001
+                _log.debug("ignorado en referencias.py:116", exc_info=True)
                 pass
         return self.mep_en(date.today())
 

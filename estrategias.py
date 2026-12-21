@@ -21,12 +21,16 @@ Uso:
 """
 from __future__ import annotations
 
+import logging
+
 import json
 import math
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+_log = logging.getLogger(__name__)
 
 BASE = Path(__file__).resolve().parent
 DATOS = BASE / "datos"
@@ -237,6 +241,7 @@ def disparos(d: pd.DataFrame, reglas: dict) -> pd.DataFrame:
         try:
             out[k] = r["f"](d).fillna(False).astype(bool)
         except Exception:  # noqa: BLE001 (le falta una columna, p. ej. sin historia suficiente)
+            _log.debug("ignorado en estrategias.py:239", exc_info=True)
             out[k] = pd.Series(False, index=d.index)
     return pd.DataFrame(out, index=d.index)
 

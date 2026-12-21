@@ -4,7 +4,8 @@ name: Pruebas
 on:
   push:
     branches: [main]
-    paths: ["*.py", "bot/**", "config.json", ".github/workflows/**"]
+    paths: ["*.py", "bot/**", "config.json", "requirements*.txt", "pyproject.toml", ".github/workflows/**"]
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -20,11 +21,16 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements-dev.txt
       - name: Bot
         run: node --test bot/test/bot.test.mjs
+      - name: Estilo y errores comunes (ruff)
+        run: ruff check .
+      - name: "Tipos (mypy, informativo: todavía tiene avisos pendientes)"
+        continue-on-error: true
+        run: mypy .
       - name: Sistema de alertas
-        run: python pruebas.py
+        run: pytest -q
       - name: Avisar si algo falló
         if: failure()
         env:

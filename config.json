@@ -198,5 +198,40 @@
     "activo": true,
     "cuantos": 100,
     "_nota": "Además de los CEDEARs de la lista, sigue los 100 que más se operan en BYMA (se actualiza cada semana). Sin apalancados ni inversos."
-  }
+  },
+  "piloto": {
+    "_nota": "Piloto automático (piloto.py): compra y vende solo, con tus reglas y tus topes. Arranca en SIMULADO (plata ficticia, no manda órdenes). El modo se cambia por Telegram con /piloto (apagado, simulado o real); esto es solo lo que usa si nunca lo cambiaste. Topes en % de la cuenta. Pasalo a real solo después de verlo andar en simulado.",
+    "modo_por_defecto": "simulado",
+    "capital_simulado": 200000,
+    "max_ordenes_por_dia": 4,
+    "max_compra_por_dia_pct": 20,
+    "tope_titulo_pct": 15,
+    "una_accion_hasta_pct": 20,
+    "monto_minimo": 5000,
+    "reserva_pesos": 0,
+    "plazo": "T1",
+    "min_cerradas_para_juzgar": 5,
+    "grupos": [
+      "cedears"
+    ],
+    "avisar_simulado": false,
+    "pedir_real_el": null,
+    "promediar": true,
+    "promediar_baja_min_pct": 3,
+    "promediar_tope_pct": 20,
+    "noticias_malas_hasta": -0.35,
+    "diversificar_max_pct": 25,
+    "diversificar_objetivo_pct": 20,
+    "diversificar_ganancia_min_pct": 1,
+    "venta_min_pct": 5,
+    "freno_semana_pct": 8,
+    "max_trabado_pct": 50,
+    "trabado_desde_pct": -5,
+    "max_sector_pct": 30,
+    "reglas_relajadas_grupos": [],
+    "_nota_pedir_real_el": "\"AAAA-MM-DD\": ese día te pregunta por Telegram, con un botón, si pasa a real. Nunca pasa solo.",
+    "_nota_grupos": "grupos: dónde compra (\"cedears\" y/o \"acciones\"). Por defecto solo CEDEARs: en el pasado, en acciones argentinas perdía (ver piloto_historia.py). reglas_relajadas_grupos: grupos donde también usa sus mejores reglas aunque no pasen el backtest estricto (más señales, menos seguridad estadística)."
+  },
+  "aportes_iniciales": null,
+  "_nota_aportes_iniciales": "Opcional. Si arrancás el registro con plata que ya tenías puesta, poné {\"monto\": lo que pusiste en total hasta ese día, \"hasta\": \"AAAA-MM-DD\"}: de ahí en más suma los depósitos y retiros de registro/depositos.csv. Vacío: calcula lo depositado con la caja (efectivo − ventas + compras), que puede confundir una venta que todavía no se acreditó con un depósito."
 }

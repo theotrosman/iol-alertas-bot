@@ -9,10 +9,14 @@ El día del balance una acción puede moverse ±10% en cualquier dirección, por
 """
 from __future__ import annotations
 
+import logging
+
 import json
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / "datos" / "balances.json"
@@ -48,6 +52,7 @@ def proximos(dias: int = 14) -> dict[str, dict]:
         try:
             filas = _bajar(d)
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en balances.py:50", exc_info=True)
             continue
         for f in filas:
             sim = (f.get("symbol") or "").upper()

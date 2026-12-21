@@ -57,10 +57,12 @@ export default {
     ctx.waitUntil(dispararWorkflow(env, modo));
     if (modo === "normal") ctx.waitUntil(revisarAvisos(env).catch(e => registrarFalla(env, "avisos", e && e.stack || e)));
     ctx.waitUntil(asegurarBotones(env).catch(() => {}));
+    ctx.waitUntil(noMolestar(env).then(on => on && guardarBaseNoMolestar(env)).catch(() => {}));
   },
 
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
+    if (url.pathname.startsWith("/wallet/")) return atenderWallet(req, env, url);
     if (url.pathname === "/salud" && url.searchParams.get("completo") && claveOk(req, env))
       return json(await saludCompleta(env));
     if (url.pathname === "/salud") return json({ ok: true, ahora: new Date().toISOString() });
@@ -75,6 +77,27 @@ export default {
         } while (cursor);
       }
       return json(out);
+    }
+    if (url.pathname === "/nomolestar/guardar" && req.method === "POST" && claveOk(req, env)) {
+      await guardarPendiente(env, (await req.json()).texto || "");
+      return json({ ok: true });
+    }
+    if (url.pathname === "/nomolestar" && claveOk(req, env)) {
+      if (req.method === "POST") await ponerNoMolestar(env, !!(await req.json()).activo);
+      return json({ activo: await noMolestar(env) });
+    }
+    if (url.pathname === "/piloto" && claveOk(req, env))
+      return json({ control: await controlPiloto(env), pedidos: await pedidosPiloto(env) });
+    if (url.pathname === "/piloto/pausar" && req.method === "POST" && claveOk(req, env)) {
+      const { motivo } = await req.json();
+      await guardarControl(env, { ...(await controlPiloto(env)), pausado: true, motivo_pausa: String(motivo || "").slice(0, 200) });
+      return json({ ok: true });
+    }
+    if (url.pathname === "/piloto/hecho" && req.method === "POST" && claveOk(req, env)) {
+      const { ids } = await req.json();
+      const quedan = (await pedidosPiloto(env)).filter(p => !(ids || []).map(String).includes(String(p.id)));
+      await env.MEMORIA.put("piloto:pedidos", JSON.stringify(quedan));
+      return json({ ok: true, quedan: quedan.length });
     }
     if (url.pathname === "/setup" && url.searchParams.get("key") === env.WEBHOOK_SECRET) {
       const r = await tg(env, "setWebhook", {
@@ -217,6 +240,7 @@ async function dispararWorkflow(env, modo) {
   const dia = new Date().toISOString().slice(0, 10);
   if (!env.ALLOWED_CHAT_ID || !env.MEMORIA || await env.MEMORIA.get(`aviso_reloj:${dia}`)) return;
   await env.MEMORIA.put(`aviso_reloj:${dia}`, "1", { expirationTtl: 60 * 60 * 30 });
+  if (await noMolestar(env)) return guardarPendiente(env, `No pude arrancar las alertas de GitHub (${estado}).`);
   await responder(env, env.ALLOWED_CHAT_ID, `No pude arrancar las alertas de GitHub (${estado}).\n\n` +
     `Sin esto no te llegan las alertas ni el resumen diario. Suele ser el GITHUB_TOKEN del bot: necesita el permiso ` +
     `"Actions: read and write" sobre iol-alertas.`);
@@ -240,11 +264,16 @@ const COMANDOS = [
   { command: "ranking", description: "Lo que tenés, de la que más gana a la que más pierde" },
   { command: "semana", description: "Tu semana con gráfico: día por día y cada acción" },
   { command: "evolucion", description: "Gráfico de tu plata vs caución, dólar e inflación" },
+  { command: "piloto", description: "Piloto automático: cómo va y cómo manejarlo" },
+  { command: "pausar", description: "Frena al piloto automático" },
+  { command: "seguir", description: "El piloto vuelve a operar" },
+  { command: "nomolestar", description: "/nomolestar on: no te mando nada solo (mails siguen) · off: vuelvo" },
+  { command: "molestar", description: "Vuelvo a mandarte alertas y avisos" },
   { command: "olvidar", description: "Borrar la conversación" },
   { command: "ayuda", description: "Qué le podés preguntar" },
 ];
 const AYUDA = "Comandos disponibles:\n\n" + COMANDOS.map(c => `/${c.command} · ${c.description}`).join("\n") +
-  "\n\nTambién podés escribir normal: \"cómo va AMD\", \"si meto 300000 pesos\", \"vendé GCLA\", \"cómo vengo esta semana\", \"cuál me gana más\".";
+  "\n\nTambién podés escribir normal: \"cómo va AMD\", \"si meto 300000 pesos\", \"vendé GCLA\", \"cómo vengo esta semana\", \"cuál me gana más\", \"no compres AMD\" (piloto: /piloto).";
 
 // Telegram solo manda lo que se pidió al conectar el bot: si no incluye los botones (callback_query), tocarlos
 // no hace nada. Se revisa y se corrige solo, sin tener que entrar a /setup.
@@ -428,7 +457,7 @@ async function borrarAvisos(env, simTxt) {
 
 // cada 15 min con el mercado abierto: si alguno llegó, te avisa y lo borra
 async function revisarAvisos(env) {
-  if (!mercadoAbierto() || !env.ALLOWED_CHAT_ID) return;
+  if (!mercadoAbierto() || !env.ALLOWED_CHAT_ID || await noMolestar(env)) return;  // en no molestar quedan guardados
   const xs = await listaAvisos(env);
   if (!xs.length) return;
   const tok = await iolToken(env);
@@ -548,6 +577,7 @@ async function atenderBoton(cq, env) {
     return tg(env, "answerCallbackQuery", { callback_query_id: cq.id, show_alert: true,
       text: "Ya no hace falta tocar esto: me doy cuenta solo mirando tus operaciones de IOL. Lo ves en /historial." });
   }
+  if (tipo === "pr" || tipo === "pp") return botonPiloto(env, chat, cq, tipo, a);
   await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
   const cuenta = await datosCuenta(env).catch(() => ({}));
   const foto = await fotoSistema(env);
@@ -596,6 +626,26 @@ async function atender(upd, env) {
   if (texto === "/accion") return responder(env, chat, "Indicá el título, por ejemplo: /accion AMD");
   if (texto === "/meto") return responder(env, chat, "Indicá el monto, por ejemplo: /meto 200usd o /meto 300000");
   if (texto === "/avisos") return responder(env, chat, await textoAvisos(env));
+  if (/^\/?no ?molestar$/i.test(texto) || /^\/nomolestar\s+(on|si|sí)$/i.test(texto)) {
+    await ponerNoMolestar(env, true);
+    return responder(env, chat, TXT_NOMOLESTAR);
+  }
+  if (/^\/molestar$/i.test(texto) || /^\/nomolestar\s+(off|no)$/i.test(texto)) {
+    const desde = await env.MEMORIA.get("nomolestar").catch(() => null);
+    const xs = (await env.MEMORIA.get("nomolestar:pendientes", "json").catch(() => null)) || [];
+    const base = await env.MEMORIA.get("nomolestar:base", "json").catch(() => null);
+    const ahora = base ? await fotoPlata(env).catch(() => null) : null;
+    await ponerNoMolestar(env, false);
+    await env.MEMORIA.delete("nomolestar:pendientes");
+    await env.MEMORIA.delete("nomolestar:base");
+    return responder(env, chat, (desde || xs.length) ? resumenPendientes(xs, desde, gananciaEntre(base, ahora))
+      : "🔔 No molestar ya estaba apagado: te mando todo normal.");
+  }
+  if (/^\/(piloto|pausar|seguir|compra|vende)\b/i.test(texto) || ES_PAUSA.test(texto) || ES_SEGUIR.test(texto) ||
+      ES_NO_OPERAR.test(texto) || ES_SI_OPERAR.test(texto) || entenderPedido(texto)) {
+    const r = await atenderPiloto(env, chat, texto);
+    if (r !== null) return;
+  }
   if (texto === "/semana" || ES_SEMANA.test(texto)) return conImagen(env, chat, "semana", textoSemana(await fotoSistema(env)));
   if (texto === "/evolucion" || texto === "/evolución") {
     await conImagen(env, chat, "plata", textoEvolucion(await fotoSistema(env)));
@@ -641,11 +691,13 @@ async function atender(upd, env) {
     const previa = [...historial].reverse().find(x => x.role === "user");
     if (previa) pregunta = previa.content;
   }
-  const plantilla = await respuestaSinIA(env, pregunta, cuenta, foto).catch(() => null);
-  let { texto: respuesta, imagen } = plantilla || await preguntarIA(env, cuenta, foto, historial, pregunta);
+  const opinion = ES_OPINION.test(pregunta) && !/^\//.test(texto);  // los comandos siguen con su respuesta de siempre
+  const plantilla = opinion ? null : await respuestaSinIA(env, pregunta, cuenta, foto).catch(() => null);
+  let { texto: respuesta, imagen } = plantilla || await preguntarIA(env, cuenta, foto, historial, pregunta, { opinion });
   const nombrada = (cuenta.posiciones || []).map(p => p.simbolo).find(sm => new RegExp(`\\b${sm}\\b`, "i").test(pregunta));
   if (!nombrada && quiereCartera(pregunta)) imagen = "cartera";
-  if (nombrada) {
+  if (nombrada && opinion) imagen = `accion_${nombrada}`;
+  else if (nombrada) {
     imagen = `accion_${nombrada}`;
     const ps = respuesta.split("\n\n"), lect = ps.find(x => x.startsWith("Mi lectura"));
     respuesta = [...ps.slice(0, 2), ...(lect && !ps.slice(0, 2).includes(lect) ? [lect] : [])].join("\n\n");  // de una sola acción: corto
@@ -1518,6 +1570,55 @@ function compacto(cuenta, foto) {
   return { c, sis };
 }
 
+// ------------------------------------------------------------------ modo opinión: "¿qué opinás de…?"
+// Pide una opinión o un análisis → no se contesta con plantillas: la IA arma una opinión con TODOS los datos
+// (cuenta, piloto, cómo vienen las alertas reales, backtest y validación ciega, noticias, referencias).
+const ES_OPINION = /\b(opin[\wáéíóúñ]*|qu[eé]\s+(?:pens[aá]s|te\s+parece|onda|ves|har[ií]as)|tu\s+(?:lectura|an[aá]lisis|visi[oó]n|parecer)|analiz[\wáéíóúñ]*|an[aá]lisis|conviene|vale\s+la\s+pena|deber[ií]a|por\s*qu[eé]|explic[\wáéíóúñ]*|evalu[\wáéíóúñ]*|qu[eé]\s+hago)(?![\wáéíóúñ])/i;  // (\b no sirve después de "é")
+
+function datosParaOpinar(foto) {
+  const f = foto || {}, p = f.piloto || {}, e = p.entrenamiento || {}, v = p.validacion || {};
+  return {
+    tu_cuenta_desde_que_empezaste: f.cuenta_ahora && {
+      plata_que_metiste: $(f.cuenta_ahora.aportes), vale_hoy: $(f.cuenta_ahora.valor_total),
+      resultado_total: $(f.cuenta_ahora.profit), ganado_con_lo_vendido: $(f.cuenta_ahora.realizado),
+      comisiones_pagadas: $(f.cuenta_ahora.comisiones), hora: f.cuenta_ahora.hora },
+    contra_dejarla_en_caucion: (f.resumen_diario || {}).vs_caucion != null ? $(f.resumen_diario.vs_caucion) : null,
+    resumen_de_la_semana: (f.resumen_semanal || {}).texto ? String(f.resumen_semanal.texto).slice(0, 900) : null,
+    alertas_reales_hasta_hoy: (f.medicion || []).filter(x => !/^\s/.test(x) && !/^Detalle/.test(x)).slice(0, 3),
+    piloto_automatico: p.modo && {
+      modo: p.modo, pausado: p.pausado, ordenes_hoy: (p.hoy || []).length,
+      cuenta_cayo_en_la_semana_pct: p.caida_semana_pct,
+      no_suma_a_lo_que_tenes_porque_esta_trabado_pct: p.compras_frenadas || null,
+      reglas_apagadas_por_perder: p.reglas_apagadas,
+      entrenamiento_con_el_pasado: e.fecha && {
+        periodo: `${e.desde} a ${e.hasta}`, resultado_pct: e.resultado_pct, caucion_mismo_periodo_pct: e.caucion_pct,
+        peor_caida_pct: e.peor_caida_pct, operaciones: e.operaciones, ganadoras: e.ganadoras,
+        abiertas_perdiendo_al_final: (e.abiertas_perdiendo || []).length, forma_de_vender: (e.venta_elegida || {}).nombre },
+    },
+    prueba_ciega_de_las_senales: v.intocable && {
+      nota: "Datos que el sistema NO usó para elegir sus reglas (desde " + v.intocable_desde + "): es la mejor medida de si las señales sirven.",
+      senales_del_sistema: v.intocable.sistema, todas_las_senales: v.intocable.todas },
+    reglas_de_compra_en_el_backtest: f.historial_reglas,
+    consejos_del_sistema: (f.resumen_diario || {}).consejos,
+  };
+}
+
+const OPINION = `MODO OPINIÓN: te pidió tu opinión o un análisis. Esta vez NO es una respuesta corta: armá una opinión
+de verdad, como un analista honesto que es su amigo. Además de "cuenta" y "sistema" tenés "datos_para_opinar" (su resultado
+desde que empezó, contra la caución, la semana, cómo vienen las alertas reales, el piloto automático, su entrenamiento con el
+pasado y la PRUEBA CIEGA de las señales, que es la mejor medida de si sirven).
+- De 4 a 6 párrafos (cada uno de hasta ~300 caracteres). Total hasta ~1300 caracteres.
+- Párrafo 1: tu opinión directa, sin vueltas (si algo anda mal, decilo: "viene perdiendo y esto es por qué").
+- Párrafos del medio: los DATOS que la sostienen, con números concretos sacados de los JSON (resultado, % de la cuenta,
+  tendencia, RSI, rango, cómo le fue a la regla en el pasado vs en la prueba ciega, comisiones, noticias). Cada dato con su
+  fuente ("en la prueba ciega las señales dieron -0,2% promedio en 580 casos"). Podés comparar y hacer cuentas simples con
+  esos números (restas, porcentajes, cuántas veces más), pero NUNCA inventes un número que no salga de los datos.
+- Contá también lo que va EN CONTRA de tu opinión o qué la haría cambiar (un párrafo).
+- Último párrafo: "Mi lectura:" con qué harías vos, concreto. Respetá sus reglas (no vender en pérdida) y no prometas ganancias.
+- Si te pregunta por algo que no está en los datos (un título que no sigue el sistema, la macro de otro país), usá las
+  herramientas si sirven y decí con honestidad qué no sabés.
+- Mismo tono, mismo formato JSON ({"parrafos": [...], "imagen": ...}) y mismas reglas de siempre, salvo el largo.`;
+
 function titulosMencionados(t, cuenta, foto) {
   const universo = new Set([...Object.keys((foto && foto.estado_universo) || {}), ...Object.keys(ALIAS),
                             ...(cuenta.posiciones || []).map(p => p.simbolo)]);
@@ -1527,7 +1628,7 @@ function titulosMencionados(t, cuenta, foto) {
   return hallados.slice(0, 2);
 }
 
-async function preguntarIA(env, cuenta, foto, historial, pregunta) {
+async function preguntarIA(env, cuenta, foto, historial, pregunta, { opinion = false } = {}) {
   const { c, sis } = compacto(cuenta, foto);
   const ctx = { foto };
   // si nombra una acción, traer ya sus datos (no depender de que la IA use las herramientas)
@@ -1543,6 +1644,8 @@ async function preguntarIA(env, cuenta, foto, historial, pregunta) {
   const mensajes = [
     { role: "system", content: SISTEMA },
     { role: "system", content: contexto.slice(0, 9000) },
+    ...(opinion ? [{ role: "system", content: OPINION },
+                   { role: "system", content: `datos_para_opinar = ${JSON.stringify(datosParaOpinar(foto)).slice(0, 6000)}` }] : []),
     ...historial,
     { role: "user", content: pregunta },
   ];
@@ -1558,8 +1661,8 @@ async function preguntarIA(env, cuenta, foto, historial, pregunta) {
       r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST", signal: AbortSignal.timeout(resta),
         headers: { Authorization: `Bearer ${modelos[modeloIdx].k}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ model: modelos[modeloIdx].m, temperature: 0.3, messages: mensajes, max_tokens: 900,
-                               ...(RAZONA(modelos[modeloIdx].m) ? { reasoning_effort: ctx.esfuerzo || "medium" } : {}),
+        body: JSON.stringify({ model: modelos[modeloIdx].m, temperature: 0.3, messages: mensajes, max_tokens: opinion ? 2200 : 900,
+                               ...(RAZONA(modelos[modeloIdx].m) ? { reasoning_effort: ctx.esfuerzo || (opinion && resta > 15000 ? "high" : "medium") } : {}),
                                // solo el modelo principal usa herramientas; los de respaldo ya tienen los datos del título consultados
                                ...(ultimo || modelos[modeloIdx].m !== MODELOS[0] ? {} : { tools: HERRAMIENTAS, tool_choice: "auto" }) }),
       });
@@ -1577,7 +1680,7 @@ async function preguntarIA(env, cuenta, foto, historial, pregunta) {
         const j = fg && JSON.parse(fg);
         const cuerpo = j && (j.arguments || j);
         if (cuerpo && (cuerpo.parrafos || cuerpo.texto)) {
-          const partes = (cuerpo.parrafos || [cuerpo.texto]).map(x => String(x).trim()).filter(Boolean).slice(0, 3)
+          const partes = (cuerpo.parrafos || [cuerpo.texto]).map(x => String(x).trim()).filter(Boolean).slice(0, opinion ? 6 : 3)
             .map(x => x.charAt(0).toUpperCase() + x.slice(1));
           return { texto: limpiar(partes.join("\n\n")), imagen: String(cuerpo.imagen || "ninguna") };
         }
@@ -1609,7 +1712,7 @@ async function preguntarIA(env, cuenta, foto, historial, pregunta) {
     try {
       const j = JSON.parse(js ? js[0] : t);
       const partes = (Array.isArray(j.parrafos) ? j.parrafos : [j.texto || ""])
-        .map(x => String(x).trim()).filter(Boolean).slice(0, 3)
+        .map(x => String(x).trim()).filter(Boolean).slice(0, opinion ? 6 : 3)
         .map(x => x.charAt(0).toUpperCase() + x.slice(1));
       return { texto: limpiar(partes.join("\n\n")), imagen: String(j.imagen || "ninguna") };
     } catch {
@@ -1659,8 +1762,559 @@ async function mandarFoto(env, chat, png, epigrafe) {
 
 function json(x) { return new Response(JSON.stringify(x, null, 1), { headers: { "Content-Type": "application/json" } }); }
 
+// ------------------------------------------------------------------ piloto automático (lo opera piloto.py en GitHub)
+// Acá solo vive lo que decidís vos: el modo (apagado / simulado / real), la pausa, qué no comprar o no vender y tus
+// pedidos explícitos. Pasar a "real" y cada pedido tuyo se confirman con un botón: nada opera por un mensaje ambiguo.
+const CONTROL_DEF = { modo: "simulado", pausado: false, no_comprar: [], no_vender: [] };
+async function controlPiloto(env) {
+  const c = env.MEMORIA ? await env.MEMORIA.get("piloto:control", "json").catch(() => null) : null;
+  return { ...CONTROL_DEF, ...(c || {}) };
+}
+async function guardarControl(env, c) {
+  await env.MEMORIA.put("piloto:control", JSON.stringify({ ...c, cambiado: new Date().toISOString() }));
+}
+async function pedidosPiloto(env) {
+  return (env.MEMORIA ? await env.MEMORIA.get("piloto:pedidos", "json").catch(() => null) : null) || [];
+}
+const ES_PAUSA = /^\s*\/?(pausar|paus[aá]|fren[aá]|par[aá])(\s+(el\s+)?(piloto|todo|bot))?\s*[.!]*\s*$/i;
+const ES_SEGUIR = /^\s*\/?(seguir|segu[ií]|reanud[aá]r?|despaus[aá]r?)(\s+(el\s+)?(piloto|operando))?\s*[.!]*\s*$/i;
+const ES_NO_OPERAR = /^\s*no\s+(compres|compr[eé]s|vendas|vend[aá]s)\s+(m[aá]s\s+)?([A-Za-z][A-Za-z0-9.]{0,9})\s*[.!]*\s*$/i;
+const ES_SI_OPERAR = /^\s*(ya\s+)?(pod[eé]s|pod[ée]s volver a)\s+(comprar|vender)\s+([A-Za-z][A-Za-z0-9.]{0,9})\s*[.!]*\s*$/i;
+const ES_PEDIDO = /^\s*\/(compra|vende)\s+([A-Za-z][A-Za-z0-9.]{0,9})(?:\s+(.+))?$/i;
+
+// ---- lo que le decís al piloto en criollo ("comprá XROX", "vendé la mitad de YPFD", "no compres más CEDEARs",
+// "pausate hasta el lunes", "poné más plata en GCLA", "no más de 10% en AMD") → una intención que el piloto entiende.
+// Las preguntas ("¿compro XROX?", "conviene vender…") NO son órdenes: siguen yendo a la respuesta de siempre.
+const NO_TICKER = new Set(("de del la las el los lo mis mi tus su sus todo toda todas todos mitad un una uno tercio cuarto mas más " +
+  "plata guita en por con acciones accion acción cedears cedear argentinas argentina pesos peso lucas luca mil palo palos usd " +
+  "dolares dólares dolar dólar y ya que me te le al hasta hoy ahora tambien también eso esa ese esas esos otra otro algo " +
+  "resto parte porcion porción cartera nada").split(" "));
+const GRUPO_EN = t => /cedears?\b/i.test(t) ? "cedears" : /(acciones(\s+argentinas)?|argentinas|merval|locales)\b/i.test(t) ? "acciones" : null;
+const NOMBRE_GRUPO = { cedears: "CEDEARs", acciones: "acciones argentinas" };
+const DIA_RX = "(lunes|martes|mi[eé]rcoles|jueves|viernes|ma[nñ]ana|\\d{1,2}\\/\\d{1,2})";
+const PROPORCION = [[/\b(todas?|todo)\b/i, 1], [/\b(la\s+)?mitad\b/i, 0.5], [/\bun\s+tercio\b/i, 1 / 3], [/\bun\s+cuarto\b/i, 0.25]];
+
+function entenderPedido(texto) {
+  let t = String(texto || "").trim().replace(/^\/piloto\s+/i, "").replace(/^\/(compra|vende)\b/i, (_, v) => v.toLowerCase() === "compra" ? "comprá" : "vendé");
+  if (/[?¿]/.test(t) || /^(conviene|deber[ií]a|qu[eé]|c[oó]mo|por\s*qu[eé]|ser[aá]|y\s+si|si\s|cu[aá]nd)/i.test(t)) return null;
+  t = t.replace(/[.!]+$/, "").trim();
+  let x;
+  // pausa con fecha: "pausate hasta el lunes", "no operes hasta el 21/12"
+  if ((x = t.match(new RegExp(`^\\/?(?:paus[aá](?:te|lo|r)?|fren[aá](?:te|lo)?|par[aá](?:te)?|no\\s+operes)(?:\\s+(?:el\\s+)?piloto)?\\s+hasta\\s+(?:el\\s+)?${DIA_RX}$`, "i"))))
+    return { tipo: "pausa_hasta", dia: x[1] };
+  // grupos: "no compres más CEDEARs" / "ya podés comprar acciones argentinas" / "comprá también acciones argentinas"
+  if ((x = t.match(/^no\s+(?:compres|compr[eé]s)\s+(?:m[aá]s\s+)?(cedears?|acciones(?:\s+argentinas)?|argentinas)$/i)))
+    return { tipo: "grupo", grupo: GRUPO_EN(x[1]), accion: "evitar" };
+  if ((x = t.match(/^(?:ya\s+)?(?:pod[eé]s(?:\s+volver\s+a)?|volv[eé]\s+a)\s+comprar\s+(cedears?|acciones(?:\s+argentinas)?|argentinas)$/i)))
+    return { tipo: "grupo", grupo: GRUPO_EN(x[1]), accion: "permitir" };
+  if ((x = t.match(/^(?:compr[aá]|invert[ií]|met[eé]|pon[eé])\s+(?:tambi[eé]n\s+)?(?:en\s+)?(acciones(?:\s+argentinas)?|argentinas|cedears?)(?:\s+tambi[eé]n)?$/i)))
+    return { tipo: "grupo", grupo: GRUPO_EN(x[1]), accion: "incluir" };
+  // tope por título: "no más de 10% en AMD", "tope 10% en AMD", "sacá el tope de AMD"
+  if ((x = t.match(/^(?:no\s+(?:pongas\s+)?m[aá]s\s+de|tope(?:\s+de)?|m[aá]ximo(?:\s+de)?|hasta)\s+(\d+(?:[.,]\d+)?)\s*%\s*(?:de\s+la\s+cuenta\s+)?(?:en|de|para)\s+([a-z][a-z0-9.]{0,9})$/i)))
+    return { tipo: "tope", simbolo: x[2].toUpperCase(), pct: +x[1].replace(",", ".") };
+  if ((x = t.match(/^(?:sac[aá]|quit[aá]|borr[aá])(?:le)?\s+(?:el\s+)?tope\s+(?:de|a)\s+([a-z][a-z0-9.]{0,9})$/i)))
+    return { tipo: "tope", simbolo: x[1].toUpperCase(), pct: null };
+  // órdenes
+  const v = t.match(/^(compr[aá](?:me|la|las|lo|los)?|compra[rl]?|vend[eé](?:me|la|las|lo|los|mela|melas)?|vender|vende|pon[eé]|met[eé]|invert[ií]|sum[aá])\s+(.+)$/i);
+  if (!v) return null;
+  const lado = /^vend/i.test(v[1]) ? "venta" : "compra";
+  let resto = v[2];
+  if (/^(pon|met|invert|sum)/i.test(v[1]) && !/\ben\s+/i.test(resto) && !/^m[aá]s\s+/i.test(resto)) return null;  // "poné 50 lucas" sin dónde
+  const palabras = resto.split(/[\s,]+/);
+  const simTxt = palabras.find(w => /^[a-z][a-z0-9.]{1,9}$/i.test(w) && !NO_TICKER.has(w.toLowerCase()) && !/^(k|usd|ars|u\$s)$/i.test(w));
+  if (!simTxt) return null;
+  const simbolo = simTxt.replace(/\.$/, "").toUpperCase();
+  const sinSim = resto.replace(simTxt, " ").trim();
+  const i = { tipo: "orden", lado, simbolo, monto: null, cantidad: null, proporcion: null };
+  const antes = resto.slice(0, resto.indexOf(simTxt));
+  const nAntes = antes.match(/\b(\d+)\s*(?:acciones\s+)?(?:de\s+)?$/i);
+  const pct = sinSim.match(/(\d+(?:[.,]\d+)?)\s*%/);
+  if (lado === "venta") {
+    if (pct) i.proporcion = Math.min(1, +pct[1].replace(",", ".") / 100);
+    else if (nAntes) i.cantidad = +nAntes[1];
+    else if (/^\d+$/.test(sinSim)) i.cantidad = +sinSim;
+    else { const pr = PROPORCION.find(([r]) => r.test(sinSim)); if (pr) i.proporcion = pr[1]; }
+    if (i.proporcion === 1) i.proporcion = null;  // todas = sin cantidad
+  } else if (nAntes && !/(lucas?|mil|palos?|pesos|usd|u\$s|d[oó]lar)/i.test(resto)) i.cantidad = +nAntes[1];
+  else if (/\d/.test(sinSim)) {
+    const pl = plataEn(sinSim, null);
+    if (pl && pl.pesos) i.monto = Math.round(pl.pesos);
+    else if (pl && pl.usd) i.usd = pl.usd;
+  }
+  return i;
+}
+
+const PILOTO_REGLAS = { tope_titulo_pct: 15, monto_minimo: 5000, venta_min_pct: 5 };  // los mismos que piloto.py
+
+// Arma lo que va a hacer el piloto con precio y cantidad de este momento, y qué reglas de seguridad pisa (si pisa alguna,
+// el botón dice "Sí, igual" y el pedido lleva qué aceptaste: el piloto lo vuelve a chequear al ejecutarlo).
+async function prepararOrden(env, c, i, foto, cuentaDada) {
+  const sim = i.simbolo, lado = i.lado, enReal = c.modo === "real";
+  const q = await iolToken(env).then(t => iolGet(t, `/api/v2/bcba/Titulos/${sim}/Cotizacion`)).catch(() => null);
+  const punta = q && (q.puntas || [])[0] || {};
+  const precio = (lado === "compra" ? punta.precioVenta : punta.precioCompra) || (q && q.ultimoPrecio) || null;
+  let pos = null, disponible = null, total = null;
+  if (enReal) {
+    const cu = cuentaDada || await datosCuenta(env).catch(() => null);
+    const p = cu && (cu.posiciones || []).find(x => x.simbolo === sim);
+    if (p) pos = { cantidad: +p.cantidad, ppc: +p.precio_promedio_compra };
+    if (!cu || cu.error) return { error: "No pude leer tu cuenta de IOL recién, así que no sé cuánto tenés. Probá en un minuto." };
+    disponible = cu.disponible_para_operar; total = cu.valor_total || (cu.en_acciones || 0) + (cu.disponible_para_operar || 0);
+  } else {
+    const s = (foto && foto.piloto && foto.piloto.simulado) || {};
+    const p = (s.posiciones || {})[sim];
+    if (p) pos = { cantidad: +p.cantidad, ppc: +p.ppc };
+    disponible = s.efectivo ?? null; total = s.valor ?? null;
+  }
+  const L = [], avisos = [], acepta = [];
+  const donde = enReal ? "con tu plata real" : "en la simulación (plata ficticia)";
+  const cuando = mercadoAbierto() ? "en la próxima revisión (≤15 min)" : `cuando abra el mercado (${proximaApertura()})`;
+  if (!q) return { error: `No encontré ${sim} en IOL (¿está bien escrito?, ¿o IOL no responde?). No anoté nada.` };
+  const pedido = { lado, simbolo: sim, monto: null, cantidad: null, proporcion: null, modo: c.modo, precio_ref: precio || null };
+  if (lado === "venta") {
+    if (!pos || !(pos.cantidad >= 1)) return { error: `No tenés ${sim} ${enReal ? "en tu cuenta" : "en la simulación del piloto"}, así que no hay qué vender.` };
+    let cant = i.cantidad ? Math.min(i.cantidad, pos.cantidad) : i.proporcion ? Math.floor(pos.cantidad * i.proporcion + 1e-9) : pos.cantidad;
+    if (cant < 1) return { error: `Tenés ${pos.cantidad} ${sim}: esa parte da menos de una acción.` };
+    if (i.cantidad) pedido.cantidad = cant; else if (i.proporcion) pedido.proporcion = i.proporcion;
+    const neta = precio ? ((precio * (1 - K_LADO)) / (pos.ppc * (1 + K_LADO)) - 1) * 100 : null;
+    L.push(`Vender ${cant} de tus ${pos.cantidad} ${sim}${precio ? ` a ~${$(precio)} c/u (cobrás ≈ ${$(cant * precio * (1 - K_LADO))} netos)` : ""}, ${donde}, ${cuando}, con orden límite.`);
+    if (neta != null && neta < 0) {
+      avisos.push(`🔴 Es vender en PÉRDIDA: ${pc(neta)} neto (≈ ${$(cant * (pos.ppc * (1 + K_LADO) - precio * (1 - K_LADO)))} perdidos). Tu regla es no vender en pérdida; el piloto solo nunca lo haría.`);
+      acepta.push("perdida");
+    } else if (neta != null && neta < PILOTO_REGLAS.venta_min_pct) L.push(`Ganás ${pc(neta)} neto: menos del ${PILOTO_REGLAS.venta_min_pct}% que pide el piloto para vender solo, pero ganando.`);
+    if ((c.no_vender || []).includes(sim)) { avisos.push(`🚫 Me habías dicho "no vendas ${sim}".`); acepta.push("no_vender"); }
+  } else {
+    const ya = pos && precio ? pos.cantidad * precio : 0;
+    const topePct = (c.topes || {})[sim] ?? PILOTO_REGLAS.tope_titulo_pct;
+    const resto = total ? total * topePct / 100 - ya : null;
+    let monto = i.monto || (i.usd && foto?.referencias?.dolar_mep ? Math.round(i.usd * foto.referencias.dolar_mep) : null);
+    if (i.cantidad && precio) monto = Math.round(i.cantidad * precio * (1 + K_LADO));
+    const elegido = !monto;
+    if (elegido && disponible == null) return { error: `No sé cuánta plata tiene ${enReal ? "tu cuenta" : "la simulación"} ahora: decime cuánto, "comprá ${sim} 50000".` };
+    if (elegido) {  // sin monto: lo que entra hasta el tope por título, con la plata disponible
+      monto = Math.floor(Math.min(disponible ?? 0, resto != null && resto > 0 ? resto : PILOTO_REGLAS.monto_minimo * 2));
+    }
+    if (disponible != null && disponible < Math.min(monto, PILOTO_REGLAS.monto_minimo))
+      return { error: `No te alcanza: ${enReal ? "tenés" : "la simulación tiene"} ${$(disponible)} disponibles${precio ? ` y ${sim} está a ${$(precio)}` : ""}.` };
+    if (disponible != null && monto > disponible) { L.push(`Pediste ${$(monto)} pero hay ${$(disponible)} disponibles: uso eso.`); monto = Math.floor(disponible); }
+    const cant = precio ? (i.cantidad || Math.floor(monto / (precio * (1 + K_LADO)))) : null;
+    if (precio && cant < 1) return { error: `Con ${$(monto)} no alcanza para una ${sim} (está a ${$(precio)}).` };
+    if (i.cantidad) pedido.cantidad = i.cantidad; else pedido.monto = monto;
+    L.push(`Comprar ${cant ? `${cant} ${sim} a ~${$(precio)} c/u (≈ ${$(cant * precio * (1 + K_LADO))} con comisiones)` : `${sim} por hasta ${$(monto)}`}, ${donde}, ${cuando}, con orden límite.` +
+      (elegido ? ` El monto lo elegí yo: lo que entra hasta el tope de ${topePct}% de la cuenta por título; si querés otro, decime "comprá ${sim} 50000".` : ""));
+    if (pos && precio && precio < pos.ppc) L.push(`Ya tenés ${pos.cantidad} a ${$(pos.ppc)}: esto es promediar a la baja (tu precio promedio bajaría).`);
+    const despues = ya + monto;
+    if (total && despues > total * topePct / 100 * 1.01) {
+      avisos.push(`📏 Pasa el tope de ${topePct}% de la cuenta por título: ${sim} quedaría en ${Math.round(despues / total * 100)}%.`);
+      acepta.push("tope");
+    }
+    if (monto < PILOTO_REGLAS.monto_minimo) { avisos.push(`💸 Es menos de ${$(PILOTO_REGLAS.monto_minimo)}: la comisión se come buena parte.`); acepta.push("minimo"); }
+    if ((c.no_comprar || []).includes(sim)) { avisos.push(`🚫 Me habías dicho "no compres ${sim}".`); acepta.push("no_comprar"); }
+    const g = foto?.estado_universo?.[sim]?.grupo;
+    if (g && (c.evitar_grupos || []).includes(g)) { avisos.push(`🚫 Me habías dicho que no compre ${NOMBRE_GRUPO[g]}.`); acepta.push("grupo"); }
+  }
+  const pausaFecha = c.pausado_hasta && new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10) < c.pausado_hasta;
+  if (c.pausado || pausaFecha) { avisos.push(`⏸️ El piloto está pausado${c.motivo_pausa ? ` porque ${c.motivo_pausa} (freno)` : ""}${c.pausado_hasta ? ` hasta el ${ddmm(c.pausado_hasta)}` : ""}. Tu pedido igual se hace; él solo no opera.`); if (c.motivo_pausa) acepta.push("freno"); }
+  return { pedido: { ...pedido, acepta }, lineas: L, avisos };
+}
+
+async function confirmarOrden(env, chat, c, i, cuenta) {
+  if (c.modo === "apagado") return responder(env, chat, "El piloto está apagado: prendelo con /piloto simulado o /piloto real para que haga pedidos.");
+  const r = await prepararOrden(env, c, i, await fotoSistema(env), cuenta);
+  const entendi = `🤖 Entendí: ${i.lado === "compra" ? "comprar" : "vender"} ${i.simbolo}` +
+    (i.cantidad ? ` (${i.cantidad})` : i.proporcion ? ` (${Math.round(i.proporcion * 100)}% de lo que tenés)` : i.monto ? ` por ${$(i.monto)}` : "") + ".";
+  if (r.error) return responder(env, chat, `${entendi}\n\n${r.error}`);
+  const id = Date.now().toString(36);
+  await env.MEMORIA.put(`piloto:borrador:${id}`, JSON.stringify({ id, ...r.pedido }), { expirationTtl: 3600 });
+  const pisa = r.avisos.length > 0;
+  const texto = [entendi, "", "Qué va a hacer el piloto:", ...r.lineas,
+    ...(pisa ? ["", "⚠️ Ojo, esto va contra las reglas de seguridad:", ...r.avisos] : []),
+    "", pisa ? "¿Lo hago igual?" : "¿Confirmás?"].join("\n");
+  return tg(env, "sendMessage", { chat_id: chat, text: texto,
+    reply_markup: { inline_keyboard: [[{ text: pisa ? "⚠️ Sí, igual hacelo" : "✅ Sí, hacelo", callback_data: `pp:${id}` }, { text: "No, cancelar", callback_data: "pp:no" }]] } });
+}
+
+async function atenderPreferencia(env, chat, c, i) {
+  if (i.tipo === "pausa_hasta") {
+    const dia = fechaProgramada(i.dia);
+    if (!dia) return responder(env, chat, "No entendí hasta cuándo. Ejemplos: \"pausate hasta el lunes\" · \"pausate hasta el 21/12\"");
+    await guardarControl(env, { ...c, pausado: false, pausado_hasta: dia });
+    return responder(env, chat, `⏸️ Entendí: pausa hasta el ${ddmm(dia)}. Hasta entonces el piloto no compra ni vende solo; ese día vuelve solo. Tus pedidos sí los hago. Para volver antes: /seguir`);
+  }
+  if (i.tipo === "grupo") {
+    const g = i.grupo, n = NOMBRE_GRUPO[g];
+    const evitar = new Set(c.evitar_grupos || []), incluir = new Set(c.incluir_grupos || []);
+    if (i.accion === "evitar") { evitar.add(g); incluir.delete(g); }
+    else { evitar.delete(g); if (i.accion === "incluir") incluir.add(g); }
+    await guardarControl(env, { ...c, evitar_grupos: [...evitar], incluir_grupos: [...incluir] });
+    if (i.accion === "evitar") return responder(env, chat, `🚫 Entendí: el piloto no compra más ${n} (lo que ya tiene lo sigue vendiendo cuando gane). Para volver: "ya podés comprar ${n}".`);
+    return responder(env, chat, `✅ Entendí: el piloto puede comprar ${n} cuando haya señal.` + (g === "acciones"
+      ? "\n\nOjo: en argentinas usa sus mejores reglas aunque no pasaron el backtest estricto (ganaron en las dos mitades del pasado, pero sin seguridad estadística). Si querés una en particular, pedímela: \"comprá GGAL 50 lucas\"." : ""));
+  }
+  if (i.tipo === "tope") {
+    const topes = { ...(c.topes || {}) };
+    if (i.pct == null) { delete topes[i.simbolo]; await guardarControl(env, { ...c, topes }); return responder(env, chat, `✅ Saqué tu tope de ${i.simbolo}: vuelve el normal (${PILOTO_REGLAS.tope_titulo_pct}% de la cuenta).`); }
+    if (!(i.pct > 0 && i.pct <= 100)) return responder(env, chat, "El tope va entre 1% y 100% de la cuenta.");
+    topes[i.simbolo] = i.pct;
+    await guardarControl(env, { ...c, topes });
+    return responder(env, chat, `📏 Entendí: el piloto no pone más de ${String(i.pct).replace(".", ",")}% de la cuenta en ${i.simbolo} (ni promediando). Para sacarlo: "sacá el tope de ${i.simbolo}".`);
+  }
+  return null;
+}
+
+function textoPiloto(c, foto) {
+  const p = (foto && foto.piloto) || {};
+  const L = [];
+  const modo = c.modo === "real" ? "🟢 REAL (opera con tu plata)" : c.modo === "simulado" ? "🧪 SIMULADO (plata ficticia, precios reales)" : "⚪ APAGADO";
+  L.push(`🤖 Piloto automático: ${modo}${c.pausado ? " · ⏸️ PAUSADO" : ""}`);
+  if (c.pausado && c.motivo_pausa) L.push(`🛑 Me pausé solo: ${c.motivo_pausa}. Para seguir: /seguir`);
+  const cv = p.control_vivo;
+  if (cv && cv.vivo_pct != null) L.push(`${cv.factor_tamano < 1 ? "📉" : "📊"} En vivo vs lo que prometía el pasado (últimas 2 semanas): ${pc(cv.vivo_pct)} contra ${pc(cv.esperado_pct)} esperado.` +
+    (cv.factor_tamano < 1 ? " Rinde peor de lo normal: compro con la mitad de la plata hasta que se recupere." : ""));
+  if (p.compras_frenadas) L.push(`⏸️ No sumo a lo que ya tenés: el ${Math.round(p.compras_frenadas)}% de la cuenta está en posiciones que pierden 5% o más. La plata libre la sigo usando en títulos nuevos.`);
+  if (c.real_desde && c.modo !== "real") L.push(`🗓️ Programado para arrancar con tu plata el ${ddmm(c.real_desde)}.`);
+  if (p.dolares) { const cd = Object.entries(p.dolares.comprado_en_dolares || {});
+    L.push(`💵 Usa también tus dólares: US$ ${String(p.dolares.disponible).replace(".", ",")} disponibles` +
+      (cd.length ? ` · comprado con dólares: ${cd.map(([s, l]) => `${l.cantidad} ${s}`).join(", ")} (se vende en dólares, solo ganando en dólares)` : "") + "."); }
+  if (c.modo !== "apagado") {
+    L.push("", "Cada 15 minutos con el mercado abierto: vende solo lo que gana al menos 5% neto de comisiones (nunca en pérdida) y compra CEDEARs con señal probada y también acciones argentinas con sus mejores reglas (menos probadas: ganaron en las dos mitades del pasado, pero sin seguridad estadística). Entre señales, prioriza el grupo que menos pesa en tu cuenta para diversificar, con la plata que tengas disponible (la que entra se usa sola en la próxima señal). Si algo que tenés baja y hay señal de rebote sin noticias malas, compra más para bajar tu precio promedio (hasta 20% de la cuenta en ese título). Busca diversificar: compra primero lo que no tenés, y si algo pesa más de 25% de tu cuenta vende el excedente (hasta dejarlo en 20%), solo cuando esa venta gana al menos 5% neto. Nunca caución, nunca órdenes a mercado, máximo 15% de la cuenta por título en compras nuevas (si una sola acción vale más, puede comprar una hasta 20%) y 30% por sector (el entrenamiento semanal lo puede mover entre 10% y 20% según qué anduvo mejor). Frenos: si la cuenta cae 8% en una semana se pausa sola y te avisa (aunque estés en no molestar), y si más de la mitad de la cuenta está en posiciones que pierden 5% o más, no compra nada. Cada semana compara lo que rinde en vivo con lo que prometía el pasado: si viene peor de lo normal 2 semanas seguidas, compra con la mitad de la plata hasta que se recupere.");
+  }
+  if (p.simulado) {
+    const s = p.simulado;
+    L.push("", `🧪 Simulación desde ${ddmm(s.desde)}: ${$(s.capital_inicial)} → ${$(s.valor)} (${pc(s.resultado_pct)}) · efectivo ${$(s.efectivo)}`);
+    const pos = Object.entries(s.posiciones || {});
+    if (pos.length) L.push("Tiene: " + pos.map(([k, v]) => `${v.cantidad} ${k}`).join(", "));
+  }
+  const e = p.entrenamiento;
+  if (e && e.capital) {
+    L.push("", `🧠 Entrenado con el pasado (${String(e.desde).slice(0, 7)} a ${String(e.hasta).slice(0, 7)}, sin mirar el futuro): con ${$(e.capital)} habría terminado en ${$(e.final)} (${pc(e.resultado_pct)})` +
+      (e.caucion_pct != null ? `, contra ${pc(e.caucion_pct)} de la caución` : "") + ".");
+    const aj = e.ajustes || {};
+    const pct_ = v => v >= 1000 ? "sin tope" : `${v}%`;
+    if (Object.keys(aj).length) L.push(`Ajustes que eligió (se recalculan cada semana): tope por sector ${pct_(aj.max_sector_pct)} · ganancia mínima por venta ${aj.venta_min_pct}% · promediar hasta ${aj.promediar_tope_pct}% · freno por plata trabada ${aj.max_trabado_pct >= 1000 ? "apagado" : aj.max_trabado_pct + "%"}.`);
+    if (e.venta_elegida) L.push(`Forma de vender: ${e.venta_elegida.nombre} (de ${Object.keys(e.estrategias_probadas || {}).length || 1} que prueba cada semana; se queda con la que anda bien en todo el período).`);
+    if (e.operaciones) L.push(`${e.operaciones} operaciones cerradas, todas ganando (promedio ${pc(e.promedio_pct)}) · peor caída en el camino ${pc(e.peor_caida_pct)}` +
+      ((e.abiertas_perdiendo || []).length ? ` · quedaron ${e.abiertas_perdiendo.length} abajo esperando` : "") + ".");
+  }
+  if (p.cerradas) L.push(`Operaciones cerradas: ${p.cerradas.n} (${p.cerradas.ganadoras} ganadoras) · promedio ${pc(p.cerradas.promedio_pct)} neto`);
+  const hoy = p.hoy || [];
+  if (hoy.length) {
+    L.push("", "Hoy:");
+    for (const o of hoy) L.push(`• ${o.lado === "compra" ? "Compró" : "Vendió"} ${o.cantidad} ${o.simbolo} a ${$(+o.precio)} (${o.estado})`);
+  }
+  const ap = Object.entries(p.reglas_apagadas || {});
+  if (ap.length) L.push("", "🧠 Reglas que dejó de usar porque con operaciones reales pierden: " + ap.map(([r, v]) => `${r} (${pc(v)})`).join(", "));
+  if (c.no_comprar.length) L.push(`🚫 No compra: ${c.no_comprar.join(", ")}`);
+  if (c.no_vender.length) L.push(`🚫 No vende: ${c.no_vender.join(", ")}`);
+  if ((c.evitar_grupos || []).length) L.push(`🚫 No compra ${c.evitar_grupos.map(g => NOMBRE_GRUPO[g] || g).join(" ni ")}`);
+  if ((c.incluir_grupos || []).length) L.push(`➕ También compra ${c.incluir_grupos.map(g => NOMBRE_GRUPO[g] || g).join(" y ")} (si hay señal)`);
+  if (Object.keys(c.topes || {}).length) L.push(`📏 Tus topes: ${Object.entries(c.topes).map(([s, v]) => `${s} ${String(v).replace(".", ",")}%`).join(", ")}`);
+  if (c.pausado_hasta && new Date().toISOString().slice(0, 10) < c.pausado_hasta) L.push(`⏸️ Pausado hasta el ${ddmm(c.pausado_hasta)}`);
+  if (p.api_ok === false) L.push("", `⚠️ La API de órdenes de IOL no respondió bien: ${String(p.api_error || "").slice(0, 160)}`);
+  if (p.actualizado) L.push("", `Última revisión: ${p.actualizado.slice(11, 16)} del ${ddmm(p.actualizado)}`);
+  L.push("", "Qué le podés decir:",
+    "/piloto simulado · /piloto real · /piloto apagado",
+    "/piloto real lunes (o una fecha, 14/12): programás que arranque solo ese día",
+    "/pausar · /seguir",
+    "\"no compres AMD\" · \"no vendas VALE\" · \"ya podés comprar AMD\"",
+    "\"comprá XROX\" · \"comprá AMD 50000\" · \"vendé la mitad de YPFD\" · /compra AMD 50000 · /vende VALE 5: te muestro qué voy a hacer y te pido confirmación",
+    "\"no compres más CEDEARs\" · \"comprá también acciones argentinas\" · \"no más de 10% en AMD\" · \"pausate hasta el lunes\"");
+  return L.join("\n");
+}
+
+async function atenderPiloto(env, chat, texto) {
+  if (!env.MEMORIA) return null;
+  const c = await controlPiloto(env);
+  const prog = texto.match(/^\/piloto\s+real\s+(?:el\s+)?(lunes|martes|mi[eé]rcoles|jueves|viernes|ma[nñ]ana|\d{1,2}\/\d{1,2})\s*$/i);
+  if (prog) {
+    const dia = fechaProgramada(prog[1]);
+    if (!dia) return responder(env, chat, "No entendí el día. Ejemplos: /piloto real lunes · /piloto real 14/12");
+    return tg(env, "sendMessage", { chat_id: chat, text:
+      `⚠️ Programás que el piloto arranque con tu plata real el ${ddmm(dia)} (${prog[1]}), solo, sin preguntarte de nuevo.\n\n` +
+      "Desde ese día manda órdenes de verdad durante el día y te avisa cada una. CEDEARs y acciones argentinas (estas con reglas menos probadas): 15% de la cuenta por título (hasta 20% si promedia a la baja en un rebote sin noticias malas), 20% por día en compras, 4 órdenes por día, solo órdenes límite, solo vende ganando al menos 5% neto, nunca caución. Antes de la primera orden comprueba que la API de IOL responde; si no, no opera y te avisa.\n\n" +
+      "Que haya andado en el pasado no garantiza nada: podés perder plata. Lo frenás cuando quieras con /pausar o /piloto apagado.",
+      reply_markup: { inline_keyboard: [[{ text: `✅ Sí, que arranque solo el ${ddmm(dia)}`, callback_data: `pr:d${dia}` }], [{ text: "No", callback_data: "pr:no" }]] } });
+  }
+  const m = texto.match(/^\/piloto(?:\s+(\w+))?\s*$/i);
+  if (m) {
+    const modo = (m[1] || "").toLowerCase().replace("apagar", "apagado").replace("simular", "simulado");
+    if (!modo) return responder(env, chat, textoPiloto(c, await fotoSistema(env)));
+    if (!["apagado", "simulado", "real"].includes(modo)) return responder(env, chat, "Modos: /piloto simulado · /piloto real · /piloto apagado");
+    if (modo === "real") {
+      const f = await fotoSistema(env);
+      if (!(f && f.piloto && f.piloto.api_ok === true))
+        return responder(env, chat, "Todavía no puedo pasar a real: primero tengo que comprobar que la API de órdenes de IOL me responde (lo hago solo, sin operar, en la próxima revisión con el mercado abierto). Probá de nuevo en un rato.");
+      return tg(env, "sendMessage", { chat_id: chat, text:
+        "⚠️ En modo REAL el piloto manda órdenes de verdad con tu plata, solo, durante el día, sin preguntarte (solo te avisa cada una).\n\n" +
+        "CEDEARs y acciones argentinas (estas con reglas menos probadas). Topes: 15% de la cuenta por título (hasta 20% si promedia a la baja en un rebote sin noticias malas), 20% de la cuenta por día en compras, 4 órdenes por día, solo órdenes límite, solo vende ganando al menos 5% neto. Que haya funcionado en el pasado no garantiza que gane: podés perder plata.\n\n" +
+        "Lo frenás cuando quieras con /pausar o /piloto apagado.",
+        reply_markup: { inline_keyboard: [[{ text: "✅ Sí, que opere con mi plata", callback_data: "pr:si" }], [{ text: "No, dejalo en simulado", callback_data: "pr:no" }]] } });
+    }
+    await guardarControl(env, { ...c, modo, real_desde: null });
+    return responder(env, chat, (c.real_desde ? "Cancelé el arranque programado. " : "") + (modo === "apagado" ? "⚪ Piloto apagado. No opera nada (ni simulado)." :
+      "🧪 Piloto en SIMULADO: opera con plata ficticia y precios reales, para ver si le gana a no hacer nada. Lo ves con /piloto."));
+  }
+  if (ES_PAUSA.test(texto)) {
+    await guardarControl(env, { ...c, pausado: true });
+    return responder(env, chat, "⏸️ Piloto pausado: no compra ni vende nada solo hasta que me digas /seguir. (Tus pedidos con /compra o /vende sí los hago.)");
+  }
+  if (ES_SEGUIR.test(texto)) {
+    await guardarControl(env, { ...c, pausado: false, motivo_pausa: null, pausado_hasta: null });
+    return responder(env, chat, `▶️ Listo, el piloto sigue operando (${c.modo}).`);
+  }
+  const i = entenderPedido(texto);
+  if (i && i.tipo !== "orden") return atenderPreferencia(env, chat, c, i);
+  let x = texto.match(ES_NO_OPERAR);
+  if (x) {
+    const sim = x[3].toUpperCase(), lista = /^compr/i.test(x[1]) ? "no_comprar" : "no_vender";
+    await guardarControl(env, { ...c, [lista]: [...new Set([...c[lista], sim])] });
+    return responder(env, chat, `🚫 Anotado: el piloto no va a ${lista === "no_comprar" ? "comprar" : "vender"} ${sim} hasta que me digas "ya podés ${lista === "no_comprar" ? "comprar" : "vender"} ${sim}".`);
+  }
+  x = texto.match(ES_SI_OPERAR);
+  if (x) {
+    const sim = x[4].toUpperCase(), lista = /^compr/i.test(x[3]) ? "no_comprar" : "no_vender";
+    await guardarControl(env, { ...c, [lista]: c[lista].filter(s => s !== sim) });
+    return responder(env, chat, `✅ Listo: el piloto puede volver a ${lista === "no_comprar" ? "comprar" : "vender"} ${sim} si hay señal.`);
+  }
+  x = texto.match(ES_PEDIDO);
+  if (x && x[1].toLowerCase() === "compra" && !(x[3] || "").trim()) return responder(env, chat, `Decime cuánta plata: /compra ${x[2].toUpperCase()} 50000 (o "comprá ${x[2].toUpperCase()}" y elijo yo el monto)`);
+  if (x && x[1].toLowerCase() === "vende" && x[3] && !/^\d+$/.test(x[3].trim())) return responder(env, chat, `Decime cuántas, o nada para vender todas: /vende ${x[2].toUpperCase()} 5`);
+  if (i && i.tipo === "orden") return confirmarOrden(env, chat, c, i);
+  return null;
+}
+
+function fechaProgramada(t, ahora = new Date()) {
+  const ar = new Date(ahora.getTime() - 3 * 3600e3);
+  const iso = d => d.toISOString().slice(0, 10);
+  const x = String(t).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace("manana", "manana");
+  const m = x.match(/^(\d{1,2})\/(\d{1,2})$/);
+  if (m) {
+    let d = new Date(Date.UTC(ar.getUTCFullYear(), +m[2] - 1, +m[1]));
+    if (d.getUTCMonth() !== +m[2] - 1) return null;
+    if (iso(d) < iso(ar)) d = new Date(Date.UTC(ar.getUTCFullYear() + 1, +m[2] - 1, +m[1]));
+    return iso(d);
+  }
+  const dias = { lunes: 1, martes: 2, miercoles: 3, jueves: 4, viernes: 5 };
+  const d = new Date(Date.UTC(ar.getUTCFullYear(), ar.getUTCMonth(), ar.getUTCDate()));
+  if (x === "manana") { d.setUTCDate(d.getUTCDate() + 1); return iso(d); }
+  if (!(x in dias)) return null;
+  do d.setUTCDate(d.getUTCDate() + 1); while (d.getUTCDay() !== dias[x]);
+  return iso(d);
+}
+
+async function botonPiloto(env, chat, cq, tipo, a) {
+  await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
+  const editar = text => tg(env, "editMessageText", { chat_id: chat, message_id: cq.message.message_id, text });
+  if (tipo === "pr") {
+    if (a && a.startsWith("d")) {
+      const dia = a.slice(1);
+      const c = await controlPiloto(env);
+      await guardarControl(env, { ...c, pausado: false, real_desde: dia });
+      return editar(`🗓️ Programado: el ${ddmm(dia)}, con el mercado abierto, el piloto arranca solo con tu plata y te avisa cada orden. Hasta entonces sigue en simulado. Para cancelarlo: /piloto simulado. Para frenarlo después: /pausar.`);
+    }
+    if (a !== "si") return editar("Listo, sigue en simulado.");
+    const c = await controlPiloto(env);
+    await guardarControl(env, { ...c, modo: "real" });
+    return editar("🟢 Piloto en REAL. Desde la próxima revisión con el mercado abierto opera con tu plata y te avisa cada orden. Para frenarlo: /pausar o /piloto apagado.");
+  }
+  if (a === "no") return editar("Cancelado, no hago nada.");
+  const b = await env.MEMORIA.get(`piloto:borrador:${a}`, "json").catch(() => null);
+  if (!b) return editar("Ese pedido venció (dura una hora). Mandalo de nuevo.");
+  await env.MEMORIA.delete(`piloto:borrador:${a}`);
+  const pedidos = await pedidosPiloto(env);
+  pedidos.push({ ...b, creado: new Date().toISOString() });
+  await env.MEMORIA.put("piloto:pedidos", JSON.stringify(pedidos));
+  const que = b.lado === "compra" ? `comprar ${b.cantidad ? `${b.cantidad} ` : ""}${b.simbolo}${b.monto ? ` por hasta ${$(b.monto)}` : ""}`
+    : `vender ${b.cantidad || (b.proporcion ? `el ${Math.round(b.proporcion * 100)}% de tus` : "todas tus")} ${b.simbolo}`;
+  return editar(`✅ Anotado: ${que}${b.modo === "simulado" ? " (en la simulación)" : ""}. El piloto lo hace en la próxima revisión con el mercado abierto y te avisa.` +
+    ((b.acepta || []).length ? " Aceptaste pasar por encima de las reglas que te mostré." : "") +
+    " Si el precio se mueve más de 5% en contra antes, no lo hace y te pregunta de nuevo.");
+}
+
+// ------------------------------------------------------------------ no molestar
+// El bot no te manda nada por su cuenta (alertas, piloto, avisos de precio): lo de GitHub va por mail. Si le escribís,
+// te contesta igual. Lo lee GitHub (telegram.py) por /nomolestar.
+async function noMolestar(env) {
+  return !!(env.MEMORIA && await env.MEMORIA.get("nomolestar").catch(() => null));
+}
+async function ponerNoMolestar(env, activo) {
+  if (activo) {
+    if (!(await noMolestar(env))) {
+      await env.MEMORIA.put("nomolestar", new Date().toISOString());
+      await env.MEMORIA.delete("nomolestar:base");
+      await guardarBaseNoMolestar(env).catch(() => {});
+    }
+  } else await env.MEMORIA.delete("nomolestar");
+}
+// foto de la cuenta para saber cuánto ganaste mientras estuviste en no molestar (sin contar lo que depositaste)
+async function fotoPlata(env) {
+  const [c, mep] = await Promise.all([datosCuenta(env), mepVivo(env)]);
+  if (c.valor_total == null) return null;
+  return { fecha: new Date().toISOString(), valor: c.valor_total, aportes: c.aportes || 0, mep };
+}
+async function guardarBaseNoMolestar(env) {
+  if (await env.MEMORIA.get("nomolestar:base")) return;
+  const f = await fotoPlata(env);
+  if (f) await env.MEMORIA.put("nomolestar:base", JSON.stringify(f));
+}
+// cuánto ganaste entre dos fotos: lo que cambió el valor menos lo que depositaste (o más lo que sacaste)
+function gananciaEntre(a, b) {
+  if (!a || !b) return null;
+  const puesto = (b.aportes || 0) - (a.aportes || 0);
+  const pesos = b.valor - a.valor - puesto;
+  const usd = a.mep && b.mep ? b.valor / b.mep - a.valor / a.mep - puesto / b.mep : null;
+  return { pesos, pct: a.valor ? pesos / a.valor * 100 : null, usd, puesto };
+}
+const usdSigno = n => (n < 0 ? "-US$" : "+US$") + Math.abs(Math.round(n)).toLocaleString("es-AR");
+function lineaGanancia(g) {
+  if (!g) return null;
+  const signo = g.pesos >= 0 ? "+" : "-";
+  return `${g.pesos >= 0 ? "💰 Ganaste" : "📉 Perdiste"} ${signo}${$(Math.abs(g.pesos))}` +
+    (g.pct != null ? ` (${pc(g.pct)})` : "") + (g.usd != null ? ` · en dólares ${usdSigno(g.usd)}` : "") +
+    (Math.abs(g.puesto) >= 1 ? ` (sin contar los ${$(Math.abs(g.puesto))} que ${g.puesto > 0 ? "depositaste" : "sacaste"})` : "") + ".";
+}
+// lo que no te mandé mientras estabas en no molestar (para el resumen al volver)
+async function guardarPendiente(env, texto) {
+  const xs = (await env.MEMORIA.get("nomolestar:pendientes", "json").catch(() => null)) || [];
+  xs.push({ fecha: new Date().toISOString(), texto: String(texto).slice(0, 1500) });
+  await env.MEMORIA.put("nomolestar:pendientes", JSON.stringify(xs.slice(-300)));
+}
+// "12/12 14:05" en hora argentina
+const horaAR = iso => { const d = new Date(new Date(iso).getTime() - 3 * 3600e3).toISOString(); return `${d.slice(8, 10)}/${d.slice(5, 7)} ${d.slice(11, 16)}`; };
+function resumenPendientes(xs, desde, ganancia = null) {
+  const cuando = desde ? ` (desde el ${horaAR(desde)})` : "";
+  const plata = lineaGanancia(ganancia);
+  if (!xs.length) return `🔔 Volví. Mientras estuviste en no molestar${cuando} no pasó nada para contarte.` + (plata ? `\n${plata}` : "");
+  const prim = xs.map(x => x.texto.split("\n")[0]);
+  const ops = { compré: [], vendí: [] };
+  for (const t of prim.filter(t => /Piloto/.test(t))) {
+    const m = t.match(/(compr[eé]|vend[ií])\s+(\d+)\s+([A-Z0-9.]+)\s+a\s+(\$[\d.]+)(?:.*?([+-]\d+,\d)% neto)?/i);
+    if (m) ops[/compr/i.test(m[1]) ? "compré" : "vendí"].push(`${m[2]} ${m[3]}${m[5] ? ` (${m[5]}%)` : ""}`);
+  }
+  const ejecutadas = prim.filter(t => /se ejecutó/.test(t)).length;
+  const errores = prim.filter(t => /^⚠️/.test(t));
+  const sims = re => [...new Set(prim.map(t => (t.match(re) || [])[1]).filter(Boolean))];
+  const recC = sims(/\[COMPRA\][^A-Z]*(?:Comprar|COMPRAR)\s+([A-Z0-9.]+)/), recV = sims(/\[(?:VENTA|ROTACI[OÓ]N)\][^A-Z]*(?:Vender\s+(?:\d+% de\s+)?|VENDER\s+|Podés pasar\s+)([A-Z0-9.]+)/);
+  const L = [`🔔 Volví. Mientras estuviste en no molestar${cuando}:`];
+  if (plata) L.push(plata);
+  if (ops.compré.length || ops.vendí.length) {
+    L.push(`🤖 El piloto ${[ops.compré.length && `compró ${ops.compré.join(", ")}`, ops.vendí.length && `vendió ${ops.vendí.join(", ")}`].filter(Boolean).join(" y ")}` +
+      (ejecutadas ? ` (${ejecutadas} ya ejecutada${ejecutadas > 1 ? "s" : ""} en IOL).` : "."));
+  } else L.push("🤖 El piloto no operó.");
+  if (recC.length || recV.length)
+    L.push(`📣 Señales del sistema: ${[recC.length && `compra en ${recC.slice(0, 8).join(", ")}`, recV.length && `venta en ${recV.slice(0, 8).join(", ")}`].filter(Boolean).join(" · ")}.`);
+  if (errores.length) L.push(`⚠️ ${errores.length === 1 ? "Un problema" : `${errores.length} problemas`}: ${errores[errores.length - 1].replace(/^⚠️\s*/, "").slice(0, 140)}`);
+  const otros = xs.length - prim.filter(t => /Piloto|\[COMPRA\]|\[VENTA\]|\[ROTACI|^⚠️/.test(t)).length;
+  if (otros > 0) L.push(`ℹ️ ${otros} aviso${otros > 1 ? "s" : ""} más (precios, depósitos, etc.).`);
+  L.push("Cómo quedó todo: /piloto · /estado");
+  return L.join("\n");
+}
+const TXT_NOMOLESTAR = "🔕 No molestar activado: no te mando alertas, recomendaciones ni avisos del piloto (ni por acá ni por mail). " +
+  "El piloto sigue operando igual y los resúmenes por mail siguen llegando. Si me escribís, te contesto normal. " +
+  "Con /nomolestar off te cuento todo lo que pasó mientras tanto.";
+
 // GitHub se identifica con DIARIO_CLAVE (la misma que WEBHOOK_SECRET, o una aparte cargada en los dos lados)
 function claveOk(req, env) {
   const c = req.headers.get("X-Clave");
   return !!c && (c === env.WEBHOOK_SECRET || (!!env.DIARIO_CLAVE && c === env.DIARIO_CLAVE));
+}
+
+
+// ------------------------------------------------------------------ billetera (wallet/index.html en Vercel)
+// La página está cifrada; la llave (K) la tiene solo este bot. La entrega con usuario+contraseña o con el PIN,
+// con máximo 3 intentos fallidos por hora cada uno. Lo registra wallet.py, firmado con la llave de la billetera.
+const WALLET_CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "86400" };
+const WALLET_MAX = 3, WALLET_VENTANA = 3600 * 1000;
+function wjson(x, status = 200) {
+  return new Response(JSON.stringify(x), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...WALLET_CORS } });
+}
+const wb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function sha256hex(sal, texto) {
+  const t = new TextEncoder().encode(texto), b = new Uint8Array(sal.length + t.length); b.set(sal); b.set(t, sal.length);
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", b))].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+function igualSeguro(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let d = 0; for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i); return d === 0;
+}
+async function fallosWallet(env, tipo) {
+  const ahora = Date.now(), xs = ((await env.MEMORIA.get(`wallet:fallos:${tipo}`, "json")) || []).filter(t => ahora - t < WALLET_VENTANA);
+  return xs;
+}
+async function atenderWallet(req, env, url) {
+  if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: WALLET_CORS });
+  if (req.method !== "POST") return wjson({ error: "método" }, 405);
+  let body; try { body = await req.json(); } catch { return wjson({ error: "pedido inválido" }, 400); }
+
+  if (url.pathname === "/wallet/registrar") {
+    if (!env.WALLET_PUBLICA) return wjson({ error: "falta WALLET_PUBLICA" }, 500);
+    try {
+      const pub = await crypto.subtle.importKey("spki", wb64(env.WALLET_PUBLICA), { name: "RSA-PSS", hash: "SHA-256" }, false, ["verify"]);
+      const ok = await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 32 }, pub, wb64(body.firma), new TextEncoder().encode(body.datos));
+      if (!ok) return wjson({ error: "firma inválida" }, 403);
+      const d = JSON.parse(body.datos);
+      if (Math.abs(Date.now() - Date.parse(d.fecha)) > 15 * 60 * 1000) return wjson({ error: "registro vencido" }, 403);
+      await env.MEMORIA.put("wallet:cred", JSON.stringify({ k: d.k, clave_sal: d.clave_sal, clave_hash: d.clave_hash, pin_sal: d.pin_sal, pin_hash: d.pin_hash }));
+      await env.MEMORIA.delete("wallet:fallos:clave"); await env.MEMORIA.delete("wallet:fallos:pin");
+      return wjson({ ok: true });
+    } catch (e) { return wjson({ error: "registro inválido" }, 400); }
+  }
+
+  if (url.pathname === "/wallet/entrar") {
+    const cred = await env.MEMORIA.get("wallet:cred", "json");
+    if (!cred) return wjson({ error: "sin registrar" }, 503);
+    const tipo = body.pin != null ? "pin" : "clave";
+    const fallos = await fallosWallet(env, tipo);
+    if (fallos.length >= WALLET_MAX)
+      return wjson({ error: "demasiados intentos", espera_min: Math.ceil((WALLET_VENTANA - (Date.now() - fallos[0])) / 60000) }, 429);
+    const ok = tipo === "pin"
+      ? /^\d{6}$/.test(String(body.pin)) && igualSeguro(await sha256hex(wb64(cred.pin_sal), String(body.pin)), cred.pin_hash)
+      : igualSeguro(await sha256hex(wb64(cred.clave_sal), `${String(body.usuario || "")}\n${String(body.clave || "")}`), cred.clave_hash);
+    if (!ok) {
+      fallos.push(Date.now());
+      await env.MEMORIA.put(`wallet:fallos:${tipo}`, JSON.stringify(fallos), { expirationTtl: 7200 });
+      return wjson({ error: "incorrecto", quedan: Math.max(0, WALLET_MAX - fallos.length) }, 401);
+    }
+    // sesión de una hora para leer y manejar el piloto desde la página (la llave sola no alcanza para cambiar nada)
+    const sesion = [...crypto.getRandomValues(new Uint8Array(24))].map(b => b.toString(16).padStart(2, "0")).join("");
+    await env.MEMORIA.put(`wallet:sesion:${sesion}`, "1", { expirationTtl: 3600 });
+    return wjson({ k: cred.k, sesion, piloto: await estadoPilotoWeb(env) });
+  }
+
+  if (url.pathname === "/wallet/renovar") {
+    // la página recuerda la entrada al recargar: si la sesión sigue viva, la estira otra hora
+    if (!/^[0-9a-f]{48}$/.test(String(body.sesion || "")) || !(await env.MEMORIA.get(`wallet:sesion:${body.sesion}`)))
+      return wjson({ error: "sesión vencida" }, 401);
+    await env.MEMORIA.put(`wallet:sesion:${body.sesion}`, "1", { expirationTtl: 3600 });
+    return wjson({ ok: true, piloto: await estadoPilotoWeb(env) });
+  }
+
+  if (url.pathname === "/wallet/piloto") {
+    if (!/^[0-9a-f]{48}$/.test(String(body.sesion || "")) || !(await env.MEMORIA.get(`wallet:sesion:${body.sesion}`)))
+      return wjson({ error: "sesión vencida" }, 401);
+    const c = await controlPiloto(env), a = String(body.accion || "");
+    let aviso = null;
+    if (a === "pausar") { await guardarControl(env, { ...c, pausado: true }); aviso = "⏸️ Pausaste el piloto desde la billetera."; }
+    else if (a === "seguir") { await guardarControl(env, { ...c, pausado: false, motivo_pausa: null }); aviso = `▶️ El piloto sigue operando (${c.modo}), lo reanudaste desde la billetera.`; }
+    else if (a === "simulado" || a === "apagado") {
+      await guardarControl(env, { ...c, modo: a, real_desde: null });
+      aviso = a === "apagado" ? "⚪ Apagaste el piloto desde la billetera." : "🧪 Pasaste el piloto a SIMULADO desde la billetera." + (c.real_desde ? " Se canceló el arranque programado." : "");
+    } else if (a === "real") {
+      if (body.confirmo !== true) return wjson({ error: "falta confirmar" }, 400);
+      const f = await fotoSistema(env);
+      if (!(f && f.piloto && f.piloto.api_ok === true))
+        return wjson({ error: "Todavía no comprobé que la API de órdenes de IOL responde (se prueba sola, sin operar, en la próxima revisión con el mercado abierto). Probá de nuevo en un rato." }, 409);
+      await guardarControl(env, { ...c, modo: "real", pausado: false });
+      aviso = "🟢 Pasaste el piloto a REAL desde la billetera: opera con tu plata y te aviso cada orden. Para frenarlo: /pausar.";
+    } else if (a) return wjson({ error: "acción desconocida" }, 400);
+    if (aviso && env.ALLOWED_CHAT_ID) await responder(env, env.ALLOWED_CHAT_ID, aviso).catch(() => null);
+    return wjson({ piloto: await estadoPilotoWeb(env) });
+  }
+  return wjson({ error: "no existe" }, 404);
+}
+
+async function estadoPilotoWeb(env) {
+  const c = await controlPiloto(env);
+  return { modo: c.modo, pausado: !!c.pausado, motivo_pausa: c.motivo_pausa || null, real_desde: c.real_desde || null, cambiado: c.cambiado || null };
 }

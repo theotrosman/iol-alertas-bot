@@ -1,0 +1,27 @@
+[tool.pytest.ini_options]
+python_files = ["test_*.py"]
+testpaths = ["."]
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+extend-exclude = ["datos", "cv", "docs", ".venv", "bot"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "BLE", "UP"]
+ignore = [
+  "E501",   # líneas largas: el código está en castellano y con comentarios largos a propósito
+  "E701", "E702", "E731", "E741",
+  "UP037", "UP006", "UP007", "UP035", "UP045",
+  "B905",
+  "B023", "B007",  # funciones chicas que se usan en el momento, y bucles con variable descartada
+  "UP031",
+  "I001",
+]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = false
+exclude = ["^datos/", "^cv/", "^docs/", "^\\.venv/", "^bot/"]

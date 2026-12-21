@@ -3,12 +3,14 @@
 Sistema de alertas de inversión para una cuenta de **InvertirOnline (IOL, Argentina)**, con un **bot de Telegram** al
 que le podés preguntar cosas. Mira el mercado cada 15 minutos, te avisa compras y ventas con reglas **probadas con
 backtest y prueba ciega**, te manda un resumen diario por mail y contesta por Telegram con los números de tu cuenta en
-vivo.
+vivo. Además tiene una **billetera web** cifrada con todo tu historial y un **piloto automático** opcional que opera
+con esas mismas reglas (arranca en simulado, con plata ficticia).
 
 Cada persona arma **su propia copia privada**: tu bot, tus claves, tus datos. Nada de tu cuenta pasa por este repo.
 
 > ⚠️ **No es asesoramiento financiero.** Es una herramienta que aplica reglas estadísticas sobre precios pasados. Los
-> resultados pasados no garantizan nada. Vos decidís y operás; el sistema **nunca compra ni vende solo**.
+> resultados pasados no garantizan nada. Por defecto el sistema **no compra ni vende solo**: el piloto automático viene
+> en modo simulado y solo manda órdenes reales a IOL si vos lo pasás a real desde Telegram.
 
 > Todo está en castellano rioplatense, incluido el código: los mensajes, comentarios y nombres están pensados para que se
 > entiendan sin ser programador.
@@ -24,7 +26,9 @@ Cada persona arma **su propia copia privada**: tu bot, tus claves, tus datos. Na
 5. [Configuración](#configuración)
 6. [El día a día](#el-día-a-día-hora-argentina-lunes-a-viernes)
 7. [El bot de Telegram](#el-bot-de-telegram)
-8. [Archivos, workflows y pruebas](#archivos)
+8. [Billetera web](#billetera-web)
+9. [Piloto automático](#piloto-automático)
+10. [Archivos, workflows y pruebas](#archivos)
 
 ---
 
@@ -124,6 +128,8 @@ flowchart LR
     GH <-- "cuenta, precios, historia" --> IOL[(API de IOL)]
     CF <-- "cuenta y precios en vivo" --> IOL
     CF -- "solo si ninguna plantilla sirve" --> GROQ[(Groq: IA)]
+    GH -- "wallet/index.html cifrado" --> VC["Billetera web<br/>(Vercel)"]
+    VC -- "abrir con usuario y contraseña o PIN" --> CF
 ```
 
 | Parte | Dónde corre | Qué hace |
@@ -131,13 +137,15 @@ flowchart LR
 | **Sistema de alertas** (`iol_alertas.py` y módulos) | GitHub Actions (tu repo privado) | Revisa el mercado, calcula señales, manda alertas por Telegram (o mail si Telegram falla), resumen diario por mail, publica la "foto" para el bot. |
 | **Bot** (`bot/src/index.js`) | Cloudflare Workers (gratis) | Contesta por Telegram con plantillas y datos en vivo de IOL; usa IA (Groq) solo de respaldo. Además es el **reloj**: sus crons disparan el workflow de GitHub. |
 | **Puente** (rama `bot-estado`) | Tu repo privado | Cada corrida publica `estado.json` (señales, rangos, referencias) e `imgs/*.png` (gráficos). El bot los lee con un token de solo lectura. |
+| **Billetera web** (`wallet.py`, `wallet_plantilla.html`) | Vercel (gratis), opcional | Página con todo tu historial: valor, ganancia, comparación contra caución/dólar/inflación, posiciones, señales, piloto y proyección. Se arma en cada corrida, **cifrada**; solo se abre con tu usuario y contraseña o PIN. |
+| **Piloto automático** (`piloto.py`), opcional | GitHub Actions, en cada revisión | Opera solo con las señales del sistema y tus topes. Viene en **simulado**; real solo si vos lo activás. |
 
 **¿Por qué el bot dispara a GitHub y no al revés?** El horario (`schedule`) de GitHub Actions es poco confiable (puede
 atrasarse horas). Los crons de Cloudflare son puntuales. GitHub queda como respaldo: el resumen de la noche y un
 **vigilante** cada hora que corre una revisión si el bot no lo hizo.
 
 **Costo:** todo entra en los planes gratis (GitHub Actions 2.000 min/mes en repos privados, Cloudflare Workers, Groq,
-Telegram, Gmail).
+Telegram, Gmail, Vercel Hobby).
 
 ---
 
@@ -155,6 +163,7 @@ Tiempo: ~30 minutos. Necesitás una Mac o Linux (o WSL en Windows) solo para el 
 | [Telegram](https://telegram.org) | Alertas y bot | Gratis |
 | [Groq](https://console.groq.com/keys) | IA de respaldo y resumen de noticias | Gratis |
 | Gmail con verificación en 2 pasos | Resumen diario por mail (opcional) | Gratis |
+| [Vercel](https://vercel.com/signup) | Billetera web (opcional) | Gratis (plan Hobby) |
 
 Y en tu compu: `git`, `python3` (3.11+), `node` (20+) y la CLI de GitHub [`gh`](https://cli.github.com) (`gh auth login`).
 
@@ -243,6 +252,30 @@ Desde ahí, cada push que toque `bot/` corre las pruebas y, si pasan, publica el
 
 Listo: desde el próximo día hábil corre solo de lunes a viernes, de 10 a 19.
 
+### 9. (Opcional) Billetera web
+
+Una página con todo tu historial, publicada en Vercel y cifrada: sin tu usuario y contraseña (o el PIN) es ilegible.
+Hacelo **después** del paso 6 (el bot tiene que estar publicado).
+
+1. Creá la llave. Te pide un usuario y una contraseña (los que vas a usar para entrar a la billetera, no los de IOL) y
+   un PIN de 6 dígitos:
+
+   ```bash
+   pip install -r requirements.txt
+   BOT_URL=$(gh variable get BOT_URL) python wallet.py --crear-llave
+   ```
+
+   Queda `wallet/llave.json` (se sube al repo: la parte privada va cerrada con una llave que solo tiene tu bot) y un
+   archivo local en `datos/` que **no** se sube.
+2. Subí la llave: `git add wallet/llave.json && git commit -m "Llave de la billetera" && git push`. Si hiciste el
+   paso 7, el bot se vuelve a publicar solo con la llave pública; si no, corré otra vez `cd bot && ./configurar.sh`.
+3. Registrá la billetera en el bot (una sola vez): `BOT_URL=$(gh variable get BOT_URL) python wallet.py --registrar`.
+4. En Vercel: **Add New → Project** → importá tu repo privado → **Deploy**. No hay que configurar nada: `vercel.json`
+   ya le dice que sirva la carpeta `wallet/` y que no despliegue la rama `bot-estado`.
+
+Desde la próxima revisión, `alertas.yml` arma `wallet/index.html` con tus datos y Vercel lo publica. Ver
+[Billetera web](#billetera-web).
+
 ### Correrlo en tu compu (sin GitHub)
 
 ```bash
@@ -262,9 +295,11 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | Foto del sistema (cartera, señales) y gráficos | Rama `bot-estado` de **tu repo privado** (se pisa en cada corrida, sin historial) | Vos y el bot (token de solo lectura) |
 | Caché de precios, backtest, sesión | Caché de GitHub Actions / memoria KV de Cloudflare | Solo vos |
 | Conversación con el bot | KV de Cloudflare (memoria corta) y Groq (solo si ninguna plantilla sirve) | Vos; Groq procesa el texto de esa pregunta |
+| Billetera web | `wallet/index.html` en **tu repo privado** y en Vercel, **cifrado** (AES-256-GCM + RSA-OAEP) | Cualquiera puede bajar el archivo, pero solo se abre con tu usuario y contraseña o PIN. La contraseña y el PIN no se guardan en ningún lado: el bot guarda solo sus huellas y bloquea después de 3 intentos fallidos por hora. |
 
 Este repo público **no tiene ningún dato personal**: `registro/` viene vacío (solo encabezados), `config.json` no tiene
-URLs ni cuentas, y `bot/wrangler.toml` toma tu repo y tu memoria de variables al publicar.
+URLs ni cuentas, `wallet/` trae solo una página de espera (sin llave) y `bot/wrangler.toml` toma tu repo, tu memoria y
+la llave pública de la billetera al publicar.
 
 Si alguna vez subiste algo por error: cambiá esa clave (IOL, Telegram con `/revoke` en BotFather, GitHub, Groq) y
 borrá el historial; con cambiar la clave alcanza para que deje de servir.
@@ -286,6 +321,8 @@ Todo está en `config.json`; cada sección tiene una `_nota` que la explica.
 | `objetivos_por_accion`, `objetivos_precio` | Tus objetivos manuales por título. |
 | `noticias` | Noticias del resumen diario y alias de búsqueda por título. |
 | `reglas_reales` | Apaga sola una regla si con alertas reales viene perdiendo. |
+| `piloto` | Piloto automático: modo por defecto (`simulado`), capital ficticio, topes por título y por día, monto mínimo, grupos donde compra, freno semanal, `pedir_real_el` (ese día te pregunta con un botón si pasa a real). Ver [Piloto automático](#piloto-automático). |
+| `aportes_iniciales` | Opcional: lo que ya tenías puesto al arrancar el registro (`{"monto": …, "hasta": "AAAA-MM-DD"}`). Con eso, lo depositado = ese monto + `registro/depositos.csv`; sin eso, se calcula con la caja. |
 
 **Variables de GitHub** (Settings → Secrets and variables → Actions → *Variables*): `BOT_URL` (la URL de tu Worker) y
 `KV_MEMORIA_ID` (ID de la memoria del bot). Las deja `configurar.sh`.
@@ -329,12 +366,18 @@ Todo está en `config.json`; cada sección tiene una `_nota` que la explica.
 - **Plantillas sin IA** para casi todo: cartera (`/estado`), plata, señales (`/recomendar`), una acción (`/accion X`),
   "si meto 200usd", noticias. Solo si nada encaja contesta la IA (Groq, varios modelos con límite de tiempo).
 - **Comandos:** `/estado /recomendar /senales /accion /meto /plata /noticias /dolar /avisame /avisos /historial /hoy
-  /ranking /semana /evolucion /salud /olvidar /ayuda` (el menú de Telegram se carga solo).
+  /ranking /semana /evolucion /piloto /pausar /seguir /nomolestar /molestar /salud /olvidar /ayuda` (el menú de
+  Telegram se carga solo).
   - `/hoy`: cuánto se mueve hoy la cartera y cada título (variación del día de IOL), en plata y en %.
   - `/ranking`: lo que tenés de la que más gana a la que más pierde, con su peso en la cuenta; avisa si alguna pasa el
     tope del 20%. También con "cuál me gana más".
   - `/semana`: el gráfico y el resumen de la semana hasta el último cierre (también "cómo vengo esta semana").
   - `/evolucion`: el gráfico "Tu plata" (contra caución, dólar MEP e inflación) y el día por día.
+  - `/piloto`: cómo va el piloto automático y botones para cambiar de modo; `/pausar` y `/seguir` lo frenan y lo
+    reanudan. También entiende "no compres AMD", "comprá AMD 50000" o "vendé la mitad de YPFD" (siempre te pide
+    confirmación antes de mandar una orden).
+  - `/nomolestar on` / `off` (o `/molestar`): deja de mandarte mensajes solo (los mails siguen) y te junta lo pendiente
+    para cuando vuelvas. También desde Actions → *No molestar*.
 - **Botones** en las alertas: "Cómo viene / Noticias / Qué dice el sistema" y, en compras, "Sugerime otra opción".
 - **Solo te contesta a vos** (`ALLOWED_CHAT_ID`). Las rutas internas (`/diario`, `/salud?completo=1`, `/setup`) piden
   la clave (`DIARIO_CLAVE` / `WEBHOOK_SECRET`).
@@ -342,11 +385,65 @@ Todo está en `config.json`; cada sección tiene una `_nota` que la explica.
 
 ---
 
+## Billetera web
+
+`wallet.py` junta todo en un solo archivo, `wallet/index.html`, y lo cifra. Se rearma al final de cada revisión
+(`alertas.yml`) y Vercel lo publica tal cual. Muestra:
+
+- **Valor, ganancia total, hoy, realizado y depositado.** La **ganancia total** es *valor de la cuenta − plata que
+  pusiste*: ya incluye lo que ganaste o perdiste con lo vendido (esa plata quedó en la cuenta), así que no hay que
+  sumarle el realizado. Debajo se desglosa: lo vendido y lo que tenés hoy.
+- **Contra caución, dólar MEP e inflación:** qué tendrías si cada peso que depositaste, el mismo día, hubiera ido a
+  caución, a dólar MEP o hubiera seguido a la inflación. Los depósitos del día cuentan en los dos lados.
+- Comisiones, plata disponible, el bonsái de salud de la cuenta, posiciones, señales, noticias, el piloto y la tabla
+  día por día. El **proyector** muestra cómo podría estar la cuenta en 1 semana a 1 año (`proyeccion.py`), con un rango
+  pesimista/optimista; cada mes compara lo proyectado con lo que pasó y se recalibra solo.
+
+**Cómo está protegida.** `python wallet.py --crear-llave` crea un par de llaves: la pública solo sirve para cerrar (la usa
+GitHub cada día) y la privada queda cerrada con una llave al azar que solo tiene tu bot. Al abrir la página, el bot
+entrega esa llave si le das el usuario y la contraseña o el PIN (máximo 3 intentos fallidos por hora cada uno). Sin el
+bot el archivo es ilegible y no se pueden probar contraseñas por fuerza bruta. Vercel sirve la página con `noindex` y
+sin caché.
+
+Sin `wallet/llave.json` no hace nada: el workflow sigue igual y la página de espera queda como está.
+
+---
+
+## Piloto automático
+
+`piloto.py` opera solo con las señales del sistema, en cada revisión con el mercado abierto. Es **opcional** y arranca
+en **simulado**: opera con plata ficticia (`piloto.capital_simulado`) y precios reales, para ver si le gana a no hacer
+nada, sin mandar órdenes.
+
+- **Vende** lo que tiene señal de venta o llegó a su objetivo, **solo si gana neto de comisiones**. Nunca vende en
+  pérdida por su cuenta.
+- **Compra** solo con reglas que pasaron el backtest con prueba ciega, con orden límite a la punta vendedora (nunca "a
+  mercado") y sin perseguir lo que ya subió más de 3% desde la señal.
+- **Topes:** % de la cuenta por título, máximo de compras y de órdenes por día, monto mínimo por orden, máximo por
+  sector, y un freno que lo pausa solo si la cuenta cae `freno_semana_pct` en una semana.
+- **Aprende de lo que pasa:** si una regla cierra varias operaciones y en promedio pierde, deja de usarla y te avisa.
+  `piloto_historia.py` lo entrena con el pasado (walk-forward, nunca usa el futuro) y `validacion.py` mide con datos que
+  no vio si un filtro extra (Lasso) mejora las señales.
+
+**Modos** (`/piloto` en Telegram): `apagado`, `simulado` y `real`. Pasar a real **solo lo podés hacer vos**, y el bot
+no lo deja si la API de órdenes de IOL no se validó antes (se valida sola en simulado, sin operar). Usa la API nueva
+de órdenes de IOL (`api.iolinversiones.com`) con clave de idempotencia: una orden reintentada no se duplica.
+`/pausar` frena todo lo automático al instante.
+
+> ⚠️ Con el piloto en real, el sistema **manda órdenes con tu plata**. Dejalo un tiempo en simulado, mirá cómo le va
+> en `/piloto` y en la billetera, y recién ahí decidí.
+
+---
+
 ## Archivos
 
 | Archivo | Qué tiene |
 |---|---|
-| `iol_alertas.py` | Programa principal: cliente de IOL, revisión, alertas, depósitos, resumen diario, foto del bot, modos (`--diario`, `--premercado`, `--simular`, `--graficos`…). |
+| `iol_alertas.py` | Programa principal: revisión, alertas, depósitos, resumen diario, foto del bot, modos (`--diario`, `--premercado`, `--simular`, `--graficos`…). |
+| `iol_cliente.py` | Cliente mínimo de la API de IOL (token, consultas, cotización con puntas). |
+| `piloto.py`, `piloto_historia.py`, `validacion.py` | Piloto automático, su entrenamiento con el pasado y la validación de sus señales. |
+| `wallet.py`, `wallet_plantilla.html`, `wallet/`, `vercel.json` | Billetera web: arma y cifra `wallet/index.html`; Vercel sirve `wallet/`. |
+| `proyeccion.py` | Proyección de la cuenta (1 semana a 1 año) y su recalibración mensual. |
 | `estrategias.py` | Indicadores, reglas de compra/venta, backtest con prueba ciega. |
 | `ciencia_datos.py` | Los gráficos de este README (`docs/graficos/`). |
 | `modelo.py` | Descarga de historia diaria (caché y corrección de splits) y universo de acciones argentinas. |
@@ -359,16 +456,18 @@ Todo está en `config.json`; cada sección tiene una `_nota` que la explica.
 | `config.json` | Toda la configuración. |
 | `registro/` | Tus alertas, depósitos y valor diario (vacío en este repo; se llena en tu copia privada). |
 | `bot/src/index.js`, `bot/wrangler.toml`, `bot/configurar.sh` | El bot, su configuración de Cloudflare y el instalador. |
-| `pruebas.py`, `bot/test/bot.test.mjs` | Pruebas (datos de ejemplo, sin tocar IOL ni mandar nada). |
+| `pruebas.py`, `test_pruebas.py`, `bot/test/bot.test.mjs` | Pruebas (datos de ejemplo, sin tocar IOL ni mandar nada). |
+| `pyproject.toml`, `requirements-dev.txt` | Configuración de `pytest`, `ruff` y `mypy`, y sus dependencias. |
 | `correr.sh`, `instalar.sh`, `aviso_basico.py` | Para correrlo en una Mac sin GitHub Actions. |
 
 ### Workflows
 
 | Workflow | Cuándo | Qué hace |
 |---|---|---|
-| `alertas.yml` | dispatch del bot, crons de respaldo, a mano | Corre `iol_alertas.py` según `modo`; publica la foto en `bot-estado`; guarda `registro/`. Si el repo no tiene secretos, no hace nada. |
-| `publicar-bot.yml` | push en `bot/**` o a mano | Pruebas del bot y, si pasan, `wrangler deploy` (toma tu repo y `KV_MEMORIA_ID` solos). |
-| `pruebas.yml` | cada push | Pruebas del bot y de Python; si falla algo, avisa por Telegram. |
+| `alertas.yml` | dispatch del bot, crons de respaldo, a mano | Corre `iol_alertas.py` según `modo`; publica la foto en `bot-estado`; arma la billetera y guarda `registro/` y `wallet/`. Si el repo no tiene secretos, no hace nada. |
+| `publicar-bot.yml` | push en `bot/**` o `wallet/llave.json`, o a mano | Pruebas del bot y, si pasan, `wrangler deploy` (toma tu repo, `KV_MEMORIA_ID` y la llave pública de la billetera solos). |
+| `pruebas.yml` | cada push y pull request | Pruebas del bot, `ruff`, `mypy` (informativo) y `pytest`; si falla algo, avisa por Telegram. |
+| `nomolestar.yml` | a mano | Prende o apaga el "no molestar" del bot sin escribirle. |
 
 **Modos de `alertas.yml`** (Actions → Alertas IOL → Run workflow): `normal`, `premercado`, `diario`, `prueba`,
 `diario-prueba`, `mensual-prueba`, `resumen`, `mail`, `medir`, `simular`, `graficos`, `backtest-ver`, `cedears-ver`.
@@ -376,8 +475,9 @@ Todo está en `config.json`; cada sección tiene una `_nota` que la explica.
 ### Pruebas
 
 ```bash
-node --test bot/test/bot.test.mjs                    # bot
-pip install -r requirements.txt && python pruebas.py # sistema de alertas
+node --test bot/test/bot.test.mjs                      # bot
+pip install -r requirements-dev.txt && pytest -q       # sistema de alertas
+ruff check .                                           # estilo y errores comunes
 ```
 
 ### Límites conocidos
@@ -386,6 +486,8 @@ pip install -r requirements.txt && python pruebas.py # sistema de alertas
 - **Groq gratis** tiene límites por minuto y por día; casi todo funciona sin IA igual.
 - **Feriados:** el bot usa un horario fijo; Python sí detecta si el mercado opera.
 - **Depósitos en dólares** no se detectan (solo pesos).
+- **Piloto automático:** opera con reglas que anduvieron en el pasado; eso no garantiza nada. En real, los topes y el
+  freno limitan cuánto puede perder, pero no lo evitan.
 
 ## Licencia
 

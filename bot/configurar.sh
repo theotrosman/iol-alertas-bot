@@ -42,7 +42,8 @@ fi
 echo "5/6 · Publicando el bot y cargando claves en Cloudflare…"
 REPO=$(cd .. && gh repo view --json nameWithOwner -q .nameWithOwner)
 [ -n "$REPO" ] || { echo "   ✗ No encontré tu repo de GitHub (instalá gh y corré: gh auth login)"; exit 1; }
-SALIDA=$(npx wrangler deploy --var "GITHUB_REPO:$REPO" 2>&1); echo "$SALIDA" | tail -3
+PUB=$(python3 -c "import json;print(json.load(open('../wallet/llave.json'))['publica'])" 2>/dev/null || true)  # billetera web (si ya la creaste)
+SALIDA=$(npx wrangler deploy --var "GITHUB_REPO:$REPO" ${PUB:+--var "WALLET_PUBLICA:$PUB"} 2>&1); echo "$SALIDA" | tail -3
 URL=$(echo "$SALIDA" | grep -oE 'https://[a-z0-9.-]+\.workers\.dev' | head -1)
 for v in TELEGRAM_BOT_TOKEN WEBHOOK_SECRET IOL_USER IOL_PASS GROQ_API_KEY TELEGRAM_CHAT_ID GITHUB_TOKEN DIARIO_CLAVE; do
   x="$(val $v)"; [ -n "$x" ] && printf '%s' "$x" | npx wrangler secret put "$v" >/dev/null 2>&1 && echo "   ✓ $v"

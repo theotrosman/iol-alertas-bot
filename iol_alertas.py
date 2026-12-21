@@ -23,6 +23,8 @@ Uso:
 """
 from __future__ import annotations
 
+import logging
+
 import argparse
 import csv
 import json
@@ -32,20 +34,22 @@ import ssl
 import sys
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from email.mime.text import MIMEText
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
 
+from iol_cliente import API, IOL, UA  # noqa: F401  (se re-exportan: otros módulos hacen `A.IOL`)
+
+_log = logging.getLogger(__name__)
+
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE))  # para importar modelo.py, estrategias.py y noticias.py
 DATOS = BASE / "datos"
 DATOS.mkdir(exist_ok=True)
-API = "https://api.invertironline.com"
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
-UA = {"User-Agent": "Mozilla/5.0 iol-alertas"}  # Cloudflare de IOL rechaza el UA por defecto de Python
 
 
 # ---------------------------------------------------------------- utilidades
@@ -91,46 +95,6 @@ def ganancia_neta(precio_venta: float, ppc: float, k: float) -> float:
     return ((precio_venta * (1 - k)) / (ppc * (1 + k)) - 1) * 100
 
 
-# ---------------------------------------------------------------- API de IOL
-class IOL:
-    def __init__(self, usuario: str, clave: str):
-        datos = urllib.parse.urlencode(
-            {"username": usuario, "password": clave, "grant_type": "password"}).encode()
-        req = urllib.request.Request(f"{API}/token", data=datos, method="POST", headers=UA)
-        with urllib.request.urlopen(req, timeout=30) as r:
-            self.token = json.load(r)["access_token"]
-
-    def get(self, ruta: str):
-        req = urllib.request.Request(f"{API}{ruta}", headers={**UA, "Authorization": f"Bearer {self.token}"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r)
-
-    def portafolio(self) -> list[dict]:
-        return self.get("/api/v2/portafolio/argentina").get("activos", [])
-
-    def cotizacion(self, simbolo: str, mercado: str = "bcba") -> dict | None:
-        """Cotización en vivo con puntas. bid = te compran (vendés acá), ask = te venden (comprás acá)."""
-        try:
-            q = self.get(f"/api/v2/{mercado}/Titulos/{urllib.parse.quote(simbolo)}/Cotizacion")
-        except Exception:  # noqa: BLE001
-            return None
-        puntas = q.get("puntas") or []
-        bid = next((p["precioCompra"] for p in puntas if p.get("precioCompra")), None)
-        ask = next((p["precioVenta"] for p in puntas if p.get("precioVenta")), None)
-        hora = q.get("fechaHora")
-        try:
-            hora_dt = datetime.fromisoformat(hora) if hora else None
-        except ValueError:
-            hora_dt = None
-        spread = ((ask - bid) / ((ask + bid) / 2) * 100) if bid and ask else None
-        libro_c = [(float(p["precioCompra"]), float(p.get("cantidadCompra") or 0)) for p in puntas if p.get("precioCompra")]
-        libro_v = [(float(p["precioVenta"]), float(p.get("cantidadVenta") or 0)) for p in puntas if p.get("precioVenta")]
-        return {"ultimo": q.get("ultimoPrecio"), "bid": bid, "ask": ask, "spread": spread, "hora": hora_dt,
-                "libro_compra": libro_c, "libro_venta": libro_v,
-                "apertura": q.get("apertura"), "maximo": q.get("maximo"), "minimo": q.get("minimo"),
-                "volumen": q.get("volumenNominal") or 0, "operaciones": q.get("cantidadOperaciones") or 0}
-
-
 # ---------------------------------------------------------------- comisiones reales
 def actualizar_comisiones(iol, cfg: dict) -> None:
     """Lee tus operaciones terminadas en IOL y usa la comisión y derechos REALES (mediana de lo cobrado).
@@ -142,7 +106,6 @@ def actualizar_comisiones(iol, cfg: dict) -> None:
     viejo = datos and (datetime.now() - datetime.fromisoformat(datos["fecha"])).days >= 7
     if datos is None or viejo:
         try:
-            from datetime import timedelta
             desde = (datetime.now() - timedelta(days=365)).date()
             ops = iol.get(f"/api/v2/operaciones?filtro.estado=terminadas&filtro.fechaDesde={desde}"
                           f"&filtro.fechaHasta={datetime.now().date()}") or []
@@ -178,6 +141,7 @@ def plata_disponible(iol) -> dict:
     try:
         e = iol.get("/api/v2/estadocuenta")
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:180", exc_info=True)
         return {}
     for c in e.get("cuentas", []):
         if c.get("tipo") == "inversion_Argentina_Pesos":
@@ -188,8 +152,11 @@ def plata_disponible(iol) -> dict:
             dolares = sum(float(x.get("saldo") or 0) - float(x.get("comprometido") or 0)
                           for d in e.get("cuentas", []) if "dolar" in (d.get("tipo") or "").lower()
                           and "argentina" in (d.get("tipo") or "").lower() for x in d.get("saldos") or [])
+            dolares_operar = sum(max((float(x.get("disponibleOperar") or 0) for x in d.get("saldos") or []), default=float(d.get("disponible") or 0))
+                                 for d in e.get("cuentas", []) if "dolar" in (d.get("tipo") or "").lower()
+                                 and "argentina" in (d.get("tipo") or "").lower())
             return {"disponible": max(0.0, float(operar)), "total": float(c.get("total") or 0), "efectivo": efectivo,
-                    "dolares": dolares}
+                    "dolares": dolares, "dolares_operar": max(0.0, min(dolares_operar, dolares) if dolares > 0 else dolares_operar)}
     return {}
 
 
@@ -218,7 +185,6 @@ def detectar_deposito(iol, caja: dict, cfg: dict, guardar: bool = True) -> float
     IOL no informa depósitos por la API, así que se calcula:
         entrada = (efectivo ahora − efectivo antes) − (ventas nuevas − compras nuevas)
     Lo que sobra es un depósito (o un dividendo/renta que te pagaron)."""
-    from datetime import timedelta
     if not caja or "efectivo" not in caja:
         return 0.0
     e = _estado()
@@ -228,6 +194,7 @@ def detectar_deposito(iol, caja: dict, cfg: dict, guardar: bool = True) -> float
         ops = iol.get(f"/api/v2/operaciones?filtro.estado=terminadas&filtro.fechaDesde={desde}"
                       f"&filtro.fechaHasta={datetime.now().date()}") or []
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:233", exc_info=True)
         return 0.0
     k = costo_lado(cfg)
     vistas = set(previo["ops"]) if previo else set()
@@ -281,6 +248,25 @@ def registrar_deposito(monto: float, fecha: str | None = None) -> None:
         w_.writerow([fecha or datetime.now(TZ).isoformat(timespec="minutes"), round(monto, 2)])
 
 
+def piloto_al_mando(cfg: dict) -> bool:
+    """¿El piloto automático opera con tu plata (modo real y sin pausa)? Entonces él te cuenta lo que hace y las
+    recomendaciones se callan, para no recibir lo mismo dos veces (o "comprá X" de algo que el piloto ya compró)."""
+    if es_prueba():
+        return False
+    try:
+        import piloto as P
+        c, _, ok = P.leer_control(os.environ.get("BOT_URL") or cfg.get("bot_url"), os.environ.get("DIARIO_CLAVE"),
+                                  P.opciones(cfg)["modo_por_defecto"])
+        return bool(ok and c["modo"] == "real" and not c.get("pausado"))
+    except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:297", exc_info=True)
+        return False
+
+
+MSJ_PILOTO_DEPOSITO = ("El piloto automático la invierte solo en la próxima señal de compra (CEDEARs, diversificando) "
+                       "y te avisa cada orden. Si querés decidir vos, mandale /pausar al bot.")
+
+
 def premercado(cfg: dict, dry: bool = False) -> None:
     """De 8 a 10 (lunes a viernes), antes de que abra BYMA: si entró plata te avisa enseguida, y la deja anotada
     para que la primera revisión con el mercado abierto te mande qué comprar con precios reales."""
@@ -304,7 +290,8 @@ def premercado(cfg: dict, dry: bool = False) -> None:
     mandar_mail(f"💰 Entraron {plata(entro)} a tu cuenta",
                 f"Detecté que entraron {plata(entro)} a tu cuenta de IOL. Disponible para operar: {plata(caja['disponible'])}.\n\n"
                 "(Si no fue un depósito, puede ser un dividendo o renta que te pagaron.)\n\n"
-                "Apenas abra el mercado te mando qué tiene respaldo para comprar con esa plata, con precios reales.")
+                + (MSJ_PILOTO_DEPOSITO if piloto_al_mando(cfg) else
+                   "Apenas abra el mercado te mando qué tiene respaldo para comprar con esa plata, con precios reales."))
 
 
 def lineas_recientes(est: dict, cotiz: dict, disponible: float, tope: float, k: float, n: int = 5) -> list[str]:
@@ -422,13 +409,13 @@ def armar_mail_deposito(monto: float, caja: dict, compras: list[dict], cfg: dict
 def fechas_compra(iol, tenencia: dict) -> dict:
     """Fecha 'promedio' de compra de lo que tenés hoy (método FIFO sobre tus operaciones reales).
     Sirve para comparar tu resultado contra el dólar, la caución y la inflación del mismo período."""
-    from datetime import date, timedelta
     out = {}
     try:
         desde = (datetime.now() - timedelta(days=3 * 365)).date()
         ops = iol.get(f"/api/v2/operaciones?filtro.estado=terminadas&filtro.fechaDesde={desde}"
                       f"&filtro.fechaHasta={datetime.now().date()}") or []
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:453", exc_info=True)
         return out
     for sim, pos in tenencia.items():
         movs = sorted((o for o in ops if o["simbolo"] == sim and o.get("cantidadOperada")),
@@ -566,6 +553,26 @@ def reglas_activas(bt: dict, lado: str, grupo: str) -> dict:
     return {k: v["mejor"] for k, v in R[lado].items() if v.get("mejor") and k not in off} if R else {}
 
 
+def reglas_relajadas(bt: dict, grupo: str, rc: dict) -> dict:
+    """{regla: horizonte} de compra que NO pasaron el backtest estricto pero ganaron en las dos mitades del pasado (neto de
+    comisiones y mejor que comprar cualquier día), sin la exigencia de significancia estadística. Solo las usa el piloto
+    en los grupos que elegiste (piloto.reglas_relajadas_grupos): son menos confiables que las probadas."""
+    import estrategias as E
+    R = (bt.get("grupos") or {}).get(grupo)
+    if not R:
+        return {}
+    off, out = reglas_apagadas(), {}
+    for k, porh in R["compra"].items():
+        if k not in E.REGLAS_COMPRA or porh.get("mejor") or k in off:
+            continue
+        buenos = [(min(x["sel"]["media"], x["ciega"]["media"]), h) for h, x in porh.items() if h != "mejor"
+                  and x["sel"]["n"] >= rc.get("min_operaciones", 30) and x["ciega"]["n"] >= rc.get("min_operaciones_ciega", 15)
+                  and x["sel"]["media"] > 0 and x["ciega"]["media"] > 0 and x["exceso_sel"] > 0 and x["exceso_ciega"] > 0]
+        if buenos:
+            out[k] = max(buenos)[1]
+    return out
+
+
 def evidencia(bt: dict, lado: str, regla: str, grupo: str, h: int | None = None) -> str:
     R = bt["grupos"][grupo]
     h = h or R[lado][regla]["mejor"]
@@ -584,6 +591,11 @@ def evidencia(bt: dict, lado: str, regla: str, grupo: str, h: int | None = None)
 
 # ---------------------------------------------------------------- balances
 _CAL_BALANCES = None
+_DESCARTES: dict[str, list[str]] = {}  # por qué no hubo señal de compra (para el log)
+
+
+def _descartar(motivo: str, sim: str) -> None:
+    _DESCARTES.setdefault(motivo, []).append(sim)
 
 
 def balance_proximo(sim: str, cfg: dict) -> dict | None:
@@ -595,6 +607,7 @@ def balance_proximo(sim: str, cfg: dict) -> dict | None:
             _CAL_BALANCES = B.proximos()
         info = B.fecha_de(sim, _CAL_BALANCES, set(cfg.get("cedears", [])))
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:619", exc_info=True)
         return None
     if not info:
         return None
@@ -615,28 +628,40 @@ def evaluar_titulo(sim: str, d, q: dict | None, pos: dict | None, bt: dict, cfg:
 
     # ---------- COMPRA: solo reglas validadas, disparadas hace poco y sin haber subido de más
     activas_c = {kk: h for kk, h in reglas_activas(bt, "compra", grupo).items() if kk in E.REGLAS_COMPRA}
+    relajadas = reglas_relajadas(bt, grupo, r) if grupo in (cfg.get("piloto") or {}).get("reglas_relajadas_grupos", []) else {}
+    relajadas = {kk: h for kk, h in relajadas.items() if kk not in activas_c}
+    activas_c = {**activas_c, **relajadas}
+    if activas_c and not (q and q.get("ask")):
+        _descartar("sin punta de venta", sim)
+    elif activas_c and d.monto20.iloc[-1] < r["monto_minimo_diario"]:
+        _descartar("poco volumen", sim)
     if activas_c and q and q.get("ask") and d.monto20.iloc[-1] >= r["monto_minimo_diario"]:
         disp = E.disparos(d, {kk: E.REGLAS_COMPRA[kk] for kk in activas_c})
         for regla in disp.columns:
             hits = disp[regla].tail(ventana)
             if not hits.any():
                 continue
+            _descartar(f"disparó {regla}", sim)
             precio_senal = float(d.c.loc[hits[hits].index[-1]])
             if (q["ask"] / precio_senal - 1) * 100 > r["max_desvio_desde_senal_pct"]:
+                _descartar("ya subió desde la señal", sim)
                 continue  # ya subió desde la señal: llegaste tarde
             if q["spread"] is not None and q["spread"] > r["spread_maximo_pct"]:
+                _descartar("spread alto", sim)
                 continue  # spread demasiado grande: entrar y salir cuesta de más
             info = E.REGLAS_COMPRA[regla]
             porh = bt["grupos"][grupo]["compra"][regla]
             # de los plazos que pasaron el backtest, el que más le gana a la caución
             # (fuerza = lo peor entre selección y prueba ciega: conservador)
             opciones = []
-            for h in (x for x in porh if isinstance(x, int) and porh[x]["ok"]):
+            relaj = regla in relajadas
+            for h in (x for x in porh if x != "mejor" and (str(x) == str(relajadas[regla]) if relaj else porh[x]["ok"])):
                 fz = min(porh[h]["sel"]["media"], porh[h]["ciega"]["media"]) * 100
                 dc = round(h * 365 / 252)
                 cu = ref.caucion_por_dias(dc) if ref else 0.0
                 opciones.append((fz - cu, h, fz, dc, cu))
             if not opciones or max(opciones)[0] <= 0:
+                _descartar("no le gana a la caución", sim)
                 continue  # no le gana a dejar la plata en caución
             _, h, fuerza, dias_corridos, cau = max(opciones)
             s_bt = porh[h]
@@ -648,10 +673,12 @@ def evaluar_titulo(sim: str, d, q: dict | None, pos: dict | None, bt: dict, cfg:
                 extra.append(f"Con la inflación al ritmo del último dato del INDEC ({str(ref.inflacion_mensual_reciente()).replace('.', ',')}% mensual), "
                              f"en ese plazo serían {pct(infl)}: en términos reales, el promedio histórico da {pct((1 + fuerza / 100) / (1 + infl / 100) * 100 - 100)}.")
             out.append({"tipo": "COMPRA", "regla": regla, "fuerza": fuerza,
-                        "precio_ejec": q["ask"], "horizonte": h,
+                        "precio_ejec": q["ask"], "horizonte": int(h),
                         "rebote": bool(info.get("rebote")),
+                        **({"relajada": True} if relaj else {}),
                         "porque": [f"{info['nombre']}: {info['explica']}.", evidencia(bt, "compra", regla, grupo, h)] + extra,
-                        "riesgo": "Que haya funcionado en el pasado no garantiza que funcione esta vez: "
+                        "riesgo": ("Regla menos probada: ganó en las dos mitades del pasado pero sin seguridad estadística. "
+                                   if relaj else "") + "Que haya funcionado en el pasado no garantiza que funcione esta vez: "
                                   f"ganó en alrededor del {gana * 100:.0f}% de los casos, también perdió muchas veces."})
 
     # ---------- COMPRA con noticias (solo si el backtest las activó)
@@ -734,6 +761,7 @@ def _explicar_con_ia_desactivado(senales: list[dict]) -> None:
     try:
         import noticias as N
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:758", exc_info=True)
         return
     hechos = {}
     for s in senales:
@@ -759,6 +787,7 @@ def contexto_noticias(s: dict, cfg: dict, desc: str = "") -> None:
         nv = N.buscar(s["simbolo"], desc, cfg["noticias"]["dias"],
                       alias=cfg["noticias"].get("alias", {}).get(s["simbolo"]), idioma=idioma, usar_ia=False)
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:783", exc_info=True)
         return
     if not nv["n"]:
         s["noticias"] = ["No encontré titulares recientes sobre esta empresa."]
@@ -1034,7 +1063,7 @@ def armar_telegram(sim: str, grupo: list[dict], alternativas: dict) -> str:
         if porh:
             meses = round((s0.get("horizonte") or 40) / 21)
             P.append(porh + f", manteniendo unos {meses} meses.")
-        if caja_ := s0.get("_caja"):
+        if s0.get("_caja"):
             pass
         if s0.get("monto_sugerido"):
             P.append(f"💵 Podés poner hasta {plata0(s0['monto_sugerido'])} (sin pasar el 20% de tu cuenta).")
@@ -1219,6 +1248,7 @@ def mercado_abierto(cfg: dict, iol=None) -> bool:
                 return True
         return False if t else True
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:1243", exc_info=True)
         return True  # ante la duda, revisar
 
 
@@ -1274,13 +1304,15 @@ def main() -> None:
         return
 
     import estrategias as E
-    import modelo as M
 
     iol = IOL(env("IOL_USER"), env("IOL_PASS"))
     if not (args.forzar or args.resumen or args.medir) and not mercado_abierto(cfg, iol):
         log("No hay operaciones en el mercado hace más de 20 minutos: está cerrado. No hago nada.")
         return
     actualizar_comisiones(iol, cfg)
+    al_mando = False if (args.dry_run or args.medir or args.resumen) else piloto_al_mando(cfg)
+    if al_mando:
+        log("Piloto automático al mando: las recomendaciones no se mandan (el piloto avisa lo que hace).")
     cartera = [a for a in iol.portafolio() if a["titulo"].get("tipo") in set(cfg["tipos_incluidos"])]
     tenencia = {a["titulo"]["simbolo"]: a for a in cartera}
     ced_tenidos = [s_ for s_, a in tenencia.items() if a["titulo"].get("tipo") == "CEDEARS"]
@@ -1290,11 +1322,21 @@ def main() -> None:
     for g in bt["grupos"]:
         ac, av = reglas_activas(bt, "compra", g), reglas_activas(bt, "venta", g)
         log(f"Reglas activas en {g} → compra: {list(ac) or 'ninguna'} | venta: {list(av) or 'ninguna'} + take-profit")
-        if ac:
+        # las relajadas (solo para el piloto) también necesitan que se miren los títulos del grupo
+        rel = reglas_relajadas(bt, g, cfg["realismo"]) if g in (cfg.get("piloto") or {}).get("reglas_relajadas_grupos", []) else {}
+        if rel:
+            log(f"Reglas del piloto (menos probadas) en {g} → compra: {list(rel)}")
+        if ac or rel:
             grupos_compra.append(g)
 
     # se monitorea SIEMPRE: tu cartera + todos los títulos de los grupos que tienen reglas de compra activas
     candidatas = set(tenencia) | set(cfg.get("watchlist", [])) | set(panel[panel.grupo.isin(grupos_compra)].simbolo)
+    try:  # lo que tiene el piloto en simulado también se sigue (para saber cuándo venderlo)
+        import piloto as P_
+        candidatas |= set(P_.leer_simulada(P_.opciones(cfg))["posiciones"])
+    except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:1325", exc_info=True)
+        pass
     cotiz = {sim: iol.cotizacion(sim) for sim in sorted(candidatas)}
     if not (args.dry_run or es_prueba()):
         guardar_puntas({s_: cotiz.get(s_) for s_ in tenencia})
@@ -1319,11 +1361,15 @@ def main() -> None:
         return
     preparados = E.preparar(panel_hoy)
     fechas = fechas_compra(iol, tenencia)
-    senales = []
+    senales, senales_piloto = [], []  # las de reglas menos probadas (relajadas) son solo para el piloto, no avisos tuyos
     for sim in sorted(candidatas):
         if sim in preparados:
-            senales += evaluar_titulo(sim, preparados[sim], cotiz.get(sim), tenencia.get(sim), bt, cfg,
-                                      ref, fechas.get(sim))
+            for x in evaluar_titulo(sim, preparados[sim], cotiz.get(sim), tenencia.get(sim), bt, cfg, ref, fechas.get(sim)):
+                (senales_piloto if x.get("relajada") else senales).append(x)
+    if _DESCARTES:
+        log("Compras evaluadas: " + " · ".join(f"{m}: {', '.join(sorted(set(v)))}" for m, v in _DESCARTES.items()))
+    else:
+        log("Compras evaluadas: ninguna regla de compra disparó en los últimos días en los títulos que miro.")
 
     k = costo_lado(cfg)
     for sim, a in tenencia.items():
@@ -1368,6 +1414,9 @@ def main() -> None:
             except Exception as e:  # noqa: BLE001
                 log(f"Señales recientes para el depósito: {e}")
             asunto_d, cuerpo_d = armar_mail_deposito(entro, caja, compras, cfg, k, ref, recientes)
+            if al_mando:
+                asunto_d = f"💰 Entraron {plata(entro)} a tu cuenta"
+                cuerpo_d = f"Disponible para operar: {plata(caja['disponible'])}.\n\n" + MSJ_PILOTO_DEPOSITO
             if args.dry_run:
                 print(asunto_d, cuerpo_d, sep="\n")
             else:
@@ -1377,16 +1426,20 @@ def main() -> None:
         c["plata_txt"] = sugerir_monto(c, caja, cfg, k)
 
     # ---- protección de ganancia, niveles de precio y plazo cumplido (sobre lo que tenés)
+    #      (con el piloto al mando no: él decide cuándo vender y te avisa)
     try:
-        avisos_de_precio(tenencia, cotiz, panel, cfg, k, args.dry_run or es_prueba(), args.dry_run)
+        if not al_mando:
+            avisos_de_precio(tenencia, cotiz, panel, cfg, k, args.dry_run or es_prueba(), args.dry_run)
     except Exception as e:  # noqa: BLE001
         log(f"Avisos de precio: error ({e})")
     try:
-        proteger_ganancias(tenencia, cotiz, cfg, k, args.dry_run or es_prueba(), args.dry_run)
+        if not al_mando:
+            proteger_ganancias(tenencia, cotiz, cfg, k, args.dry_run or es_prueba(), args.dry_run)
     except Exception as e:  # noqa: BLE001
         log(f"Protección de ganancia: error ({e})")
     try:
-        plazos_cumplidos(iol, tenencia, cotiz, cfg, k, ref, args.dry_run or es_prueba(), args.dry_run)
+        if not al_mando:
+            plazos_cumplidos(iol, tenencia, cotiz, cfg, k, ref, args.dry_run or es_prueba(), args.dry_run)
     except Exception as e:  # noqa: BLE001
         log(f"Plazo cumplido: error ({e})")
 
@@ -1397,7 +1450,7 @@ def main() -> None:
     except Exception as e:  # noqa: BLE001
         log(f"Diario de operaciones: error ({e})")
     # ---- vendiste algo: qué hacer con la plata (igual que con un depósito)
-    if ventas_nuevas and caja and not (args.dry_run or es_prueba()):
+    if ventas_nuevas and caja and not (args.dry_run or es_prueba() or al_mando):
         try:
             cobrado = sum(m for _, m in ventas_nuevas)
             sims_v = sorted({s_ for s_, _ in ventas_nuevas})
@@ -1413,7 +1466,8 @@ def main() -> None:
 
     # ---- freno: si estás operando de más, aviso en el momento (una vez por día por cada tope)
     try:
-        freno_en_el_dia(iol, cfg, args.dry_run)
+        if not al_mando:  # las órdenes del piloto no son "operar de más" tuyo
+            freno_en_el_dia(iol, cfg, args.dry_run)
     except Exception as e:  # noqa: BLE001
         log(f"Freno: no pude revisar tus operaciones ({e})")
 
@@ -1518,6 +1572,69 @@ def main() -> None:
     except Exception as e:  # noqa: BLE001
         log(f"Foto para el bot: no pude armarla ({e})")
 
+    # ---- piloto automático: opera solo con las señales (si falla, las alertas siguen igual)
+    if not (args.dry_run or args.resumen or es_prueba()):
+        try:
+            import piloto as P
+            import telegram as TG
+
+            def _evaluar(sim_, pos_):
+                return evaluar_titulo(sim_, preparados[sim_], cotiz.get(sim_), pos_, bt, cfg, ref) if sim_ in preparados else []
+
+            def _avisar(t):
+                if TG.activo():
+                    TG.texto(t)
+                else:
+                    mandar_mail("IOL piloto automático", t, solo_mail=True)
+
+            def _noticias(sim_):
+                import noticias as N_
+                ced = (tenencia.get(sim_) or {}).get("titulo", {}).get("tipo") == "CEDEARS"
+                desc = (tenencia.get(sim_) or {}).get("titulo", {}).get("descripcion", "")
+                return N_.buscar(sim_, desc, 4, idioma="en" if ced else "es", usar_ia=False)["puntaje"]
+
+            def _preguntar(t, botones):
+                if TG.activo():
+                    TG.texto(t, botones)
+
+
+            try:
+                _cap = float((caja or {}).get("total") or 0) + float((caja or {}).get("dolares") or 0) * float(ref.mep_hoy() or 0)
+                P.entrenar_si_toca(panel, cfg, k, ref=ref, log=log, capital=_cap)
+            except Exception as e:  # noqa: BLE001
+                log(f"Piloto: no pude entrenar ({e})")
+            res_p = P.correr(iol=iol, cfg=cfg, senales=senales + senales_piloto, tenencia=tenencia, cotiz=cotiz, caja=caja, k=k,
+                             evaluar=_evaluar, usuario=env("IOL_USER"), clave=env("IOL_PASS"),
+                             url_bot=os.environ.get("BOT_URL") or cfg.get("bot_url"),
+                             clave_bot=os.environ.get("DIARIO_CLAVE"), avisar=_avisar, preguntar=_preguntar,
+                             noticias=_noticias, urgente=lambda t: TG.texto(t, urgente=True) if TG.activo()
+                             else mandar_mail("🛑 Piloto automático", t, solo_mail=True), mep=ref.mep_hoy())
+            exportar_foto({"piloto": res_p})
+            log(f"Piloto ({res_p['modo']}{', pausado' if res_p.get('pausado') else ''}): "
+                f"{len(res_p.get('hoy') or [])} órdenes hoy · API de órdenes: {res_p.get('api_ok')}")
+        except Exception as e:  # noqa: BLE001
+            log(f"Piloto: {e}")
+
+    # ---- la cuenta ahora (para la billetera): el historial diario se escribe a la noche, esto la mantiene al día
+    if not (args.dry_run or args.resumen or es_prueba()):
+        try:
+            import diario as D_
+            cartera_ = [a for a in iol.portafolio() if a.get("cantidad")]
+            puntas_ = {a["titulo"]["simbolo"]: cotiz.get(a["titulo"]["simbolo"]) or iol.cotizacion(a["titulo"]["simbolo"]) or {}
+                       for a in cartera_}
+            r_ = D_.calcular(iol, plata_disponible(iol) or {}, cartera_, puntas_, k, ref, cfg)
+            exportar_foto({"cuenta_ahora": {"fecha": datetime.now(TZ).date().isoformat(),
+                                            "hora": datetime.now(TZ).isoformat(timespec="minutes"),
+                                            **{c: round(float(r_[c]), 2) for c in ("aportes", "valor_total", "profit", "realizado",
+                                                                                   "comisiones", "valor_cierre", "profit_cierre")},
+                                            # caución / dólar / inflación con lo depositado HOY incluido (si no, la billetera
+                                            # usaba las de ayer y un depósito de hoy parecía ganarle a todo)
+                                            **{c: round(float(v), 2) for c, v in (r_.get("vs") or {}).items()
+                                               if c in ("caucion", "dolar", "inflacion") and v is not None}}})
+            log(f"Cuenta ahora: {r_['valor_cierre']:,.0f} (ganancia {r_['profit_cierre']:,.0f})")
+        except Exception as e:  # noqa: BLE001
+            log(f"Cuenta ahora: no pude calcularla ({e})")
+
     if args.resumen or (not args.dry_run and toca_resumen()):
         import medicion as MD
         med = MD.texto(MD.medir(cfg, panel, cotiz, ref, costo_lado(cfg), iol), largo=True)
@@ -1552,6 +1669,10 @@ def main() -> None:
     if not nuevas:
         log(f"{len(senales)} señales, ninguna nueva. Sin mail.")
         return
+    if al_mando:  # el piloto ya actuó sobre estas señales y avisó lo que hizo: no se mandan como recomendación
+        registrar(nuevas, (caja or {}).get("disponible"))
+        log(f"{len(nuevas)} señales nuevas: no se mandan, el piloto automático está al mando.")
+        return
     for s in nuevas:
         contexto_noticias(s, cfg, (tenencia.get(s["simbolo"]) or {}).get("titulo", {}).get("descripcion", ""))
     explicar_con_ia(nuevas)
@@ -1569,6 +1690,7 @@ def main() -> None:
             if TG.activo():
                 cuerpo = armar_telegram(sim, grupo, alternativas)
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en iol_alertas.py:1655", exc_info=True)
             pass
         mandar_mail(asunto, cuerpo, botones=botones_alerta(sim, grupo[0]))
         log(f"Aviso enviado: {asunto}")
@@ -1601,12 +1723,11 @@ def simular(cfg: dict) -> None:
     precio_d = qd.get("ask") or qd.get("ultimo") or 1
     tope = caja["total"] * cfg.get("tamano", {}).get("max_pct_por_titulo", 20) / 100
     n = int(min(caja["disponible"], tope) // (precio_d * (1 + k)))
-    hist = "en el pasado ganó 55 de cada 100 veces, con un promedio de +2,9% neto"
     compra = {"tipo": "COMPRA", "simbolo": destino, "regla": "simulada", "precio_ejec": precio_d, "horizonte": 60, "fuerza": 3,
               "ultimo": qd.get("ultimo"), "bid": qd.get("bid"), "ask": qd.get("ask"), "rebote": True,
               "monto_sugerido": n * precio_d * (1 + k) if n else 0,
               "porque": ["Señal SIMULADA para probar (no es real): cayó más de 15% en 2 semanas.",
-                         f"Probada con CEDEARs… En la prueba ciega (datos que no se usaron para elegirla) apareció 30 veces: ganó en el 55%, promedio +2,9% neto."]}
+                         "Probada con CEDEARs… En la prueba ciega (datos que no se usaron para elegirla) apareció 30 veces: ganó en el 55%, promedio +2,9% neto."]}
     mandar_mail(titulo_aviso(destino, [compra]), armar_telegram(destino, [compra], {}), botones=botones_alerta(destino, compra))
     log(f"Simulación: compra de {destino}")
     if cartera:
@@ -1626,7 +1747,7 @@ def simular(cfg: dict) -> None:
                "porque": [f"SIMULADA: con lo que cobrás podrías comprar {destino}, que tiene señal de compra."]}
         mandar_mail(titulo_aviso(sim, [rot]), armar_telegram(sim, [rot], {}), botones=botones_alerta(sim, rot))
         mandar_mail(f"🟠 [ATENCIÓN] {sim} en la parte alta: te pagan {plata(bid)}",
-                    f"Aviso de precio SIMULADO para probar.\n\nMi lectura: si querés asegurar, vendé la mitad y dejá correr el resto.")
+                    "Aviso de precio SIMULADO para probar.\n\nMi lectura: si querés asegurar, vendé la mitad y dejá correr el resto.")
         log(f"Simulación: venta, rotación y aviso de precio de {sim}")
         a_v, c_v = armar_mail_deposito(base["cobrarias"], caja, [], cfg, k, ref, [], venta=sim)
         mandar_mail(a_v, c_v)
@@ -1652,7 +1773,6 @@ def preguntar_motivos(iol, cfg: dict, k: float, sin_guardar: bool) -> list[tuple
     import telegram as TG
     if not TG.activo():
         return []
-    from datetime import timedelta
     e = _estado()
     vistas = set(e.get("_ops_diario", []))
     ventas_nuevas = []
@@ -1708,6 +1828,7 @@ def motivos_guardados(cfg: dict) -> dict:
         with urllib.request.urlopen(req, timeout=20) as r:
             return json.load(r)
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:1793", exc_info=True)
         return {}
 
 
@@ -2022,6 +2143,7 @@ def balances_para_bot(simbolos: set, cfg: dict) -> dict:
         try:
             b = balance_proximo(sim, cfg)
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en iol_alertas.py:2107", exc_info=True)
             b = None
         if b:
             out[sim] = b
@@ -2031,7 +2153,6 @@ def balances_para_bot(simbolos: set, cfg: dict) -> dict:
 def solo_graficos(cfg: dict) -> None:
     """Redibuja la torta de la cartera al toque (lo pide el bot cuando ve que compraste o vendiste desde la última)."""
     iol = IOL(env("IOL_USER"), env("IOL_PASS"))
-    k = costo_lado(cfg)
     caja = plata_disponible(iol) or {}
     tipos = set(cfg["tipos_incluidos"])
     cartera = [a for a in iol.portafolio() if a.get("cantidad") and a["titulo"].get("tipo") in tipos]
@@ -2153,6 +2274,7 @@ def exportar_foto(extra: dict) -> None:
     try:
         foto = json.loads(p.read_text()) if p.exists() else {}
     except Exception:  # noqa: BLE001
+        _log.debug("ignorado en iol_alertas.py:2237", exc_info=True)
         foto = {}
     foto.update(extra)
     foto["actualizado"] = datetime.now(TZ).isoformat(timespec="minutes")
@@ -2187,6 +2309,7 @@ def guardar_historial_noticias(cfg: dict) -> None:
                           idioma="en" if sim in ced else "es", usar_ia=False)
             filas.append([hoy, sim, nv["n"], nv["puntaje"]])
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en iol_alertas.py:2271", exc_info=True)
             continue
     nuevo = not p.exists()
     with p.open("a", newline="") as f:
@@ -2247,6 +2370,7 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
                 nv = N.buscar(sim, a["titulo"].get("descripcion", ""), cfg["noticias"]["dias"],
                               alias=cfg["noticias"].get("alias", {}).get(sim), idioma="en" if ced else "es")
             except Exception:  # noqa: BLE001
+                _log.debug("ignorado en iol_alertas.py:2331", exc_info=True)
                 continue
             if nv["n"] and nv.get("resumen_ia") and abs(nv["puntaje"]) >= 0.35:
                 txt = nv["resumen_ia"] + (f" (noticias {nv['periodo']})" if nv.get("periodo") else "")
@@ -2254,6 +2378,7 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
 
     # niveles de aviso de cada cosa que tenés (para mostrarlos en una línea)
     r["niveles"] = []
+    panel_n = None
     try:
         panel_n = panel_completo(iol, cfg, [a["titulo"]["simbolo"] for a in cartera])
         for a in cartera:
@@ -2284,6 +2409,12 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
         r["portfolio"] = D.calcular_portfolio(r, anterior, historia)
     except Exception as e:  # noqa: BLE001
         log(f"Valor de la cartera: {e}")
+    # proyección del bonsái (la billetera la muestra con el proyector; el resumen mensual la compara con lo real)
+    try:
+        import proyeccion as PR
+        PR.nocturna(cfg, r, historia, panel_n, ref, iol, guardar=guardar, log=log)
+    except Exception as e:  # noqa: BLE001
+        log(f"Proyección: {e}")
     import consejos as C
     mercado = C.mercado_hoy(iol)
     mercado_txt = C.texto_mercado(mercado)
@@ -2293,6 +2424,11 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
         if q.get("bid") and ask:
             spreads[sim] = (ask - q["bid"]) / ((ask + q["bid"]) / 2) * 100
     cons = C.generar(r, cfg, spreads, mercado)
+    try:
+        import piloto as P_
+        r["piloto"] = P_.texto_mail(ref)
+    except Exception as e:  # noqa: BLE001
+        log(f"Piloto en el mail: {e}")
     asunto, cuerpo = D.armar_mail(r, anterior, ref, cons, mercado_txt)
     try:
         exportar_foto({"resumen_diario": {
@@ -2338,6 +2474,7 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
             for cid, png in imagenes.items():
                 (BASE / "bot_imgs" / f"{cid}.png").write_bytes(png)
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en iol_alertas.py:2427", exc_info=True)
             pass
         try:  # torta de la cartera con los precios del cierre (si no, de noche quedaba la de la última revisión)
             import graficos as G
@@ -2378,7 +2515,7 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
                             TG.foto(png_s, a_s)
                         except Exception as e:  # noqa: BLE001
                             log(f"Gráfico semanal: {e}")
-                    TG.texto(c_s if png_s else f"{a_s}\n\n{c_s}")
+                    TG.texto(c_s if png_s else f"{a_s}\n\n{c_s}", resumen=True)
                     log(f"Telegram enviado: {a_s}")
                 else:
                     print(a_s, c_s, sep="\n")
@@ -2399,7 +2536,15 @@ def resumen_diario(cfg: dict, dry: bool = False, solo_mensual: bool = False) -> 
             lineas_reglas = revisar_reglas_reales(cfg, panel_m, puntas, ref, k, iol, dry or es_prueba())
         except Exception as e:  # noqa: BLE001
             log(f"Reglas reales: {e}")
-        a_m, c_m, v_m = D.armar_mensual(r, historia, ref_mes.year, ref_mes.month, motivos_mes(r, costo_lado(cfg), cfg), lineas_reglas)
+        lineas_proy = []
+        try:  # ¿el bonsái proyectado se cumplió? y se recalibra sola con lo que venció
+            import proyeccion as PR
+            cal = PR.calibrar(historia, guardar=not (dry or es_prueba()))
+            lineas_proy = PR.lineas_mensual(historia, ref_mes.year, ref_mes.month, cal)
+        except Exception as e:  # noqa: BLE001
+            log(f"Proyección mensual: {e}")
+        a_m, c_m, v_m = D.armar_mensual(r, historia, ref_mes.year, ref_mes.month, motivos_mes(r, costo_lado(cfg), cfg), lineas_reglas,
+                                        lineas_proy)
         imgs_m = {}
         try:
             import graficos as G
@@ -2459,7 +2604,7 @@ def revisar_bot(cfg: dict) -> None:
             log("Chequeo del bot: responde, pero DIARIO_CLAVE no coincide con WEBHOOK_SECRET; no puedo ver el detalle.")
             s_ = {"problemas": [], "fallas_hoy": {}}
         else:
-            log(f"Chequeo del bot: {len(s_['problemas'])} problemas en vivo, fallas de hoy: {list((s_.get('fallas_hoy') or {}))}")
+            log(f"Chequeo del bot: {len(s_['problemas'])} problemas en vivo, fallas de hoy: {list(s_.get('fallas_hoy') or {})}")
         for p_ in s_["problemas"]:
             problemas[p_.split(":")[0]] = p_
         for tipo, f in (s_.get("fallas_hoy") or {}).items():
@@ -2558,6 +2703,7 @@ def reportar_falla(ex: Exception) -> None:
             _telegram(f"⚠️ IOL alertas: {titulo}", cuerpo)
             log("Aviso de error enviado por mail.")
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en iol_alertas.py:2647", exc_info=True)
             notificacion_mac("IOL alertas: " + titulo, detalle)
             log("No pude mandar el mail de error; mostré una notificación en la Mac.")
         avisados[clave] = ahora.isoformat()
@@ -2575,6 +2721,7 @@ def reportar_ok() -> None:
                         "Ya estoy revisando tu cartera de nuevo.", solo_mail=True)
             log("Aviso de recuperación enviado.")
         except Exception:  # noqa: BLE001
+            _log.debug("ignorado en iol_alertas.py:2664", exc_info=True)
             return
     if e.get("_fallas") or e.get("_caido_desde"):
         for k in ("_fallas", "_avisado", "_caido_desde"):
@@ -2583,6 +2730,8 @@ def reportar_ok() -> None:
 
 
 if __name__ == "__main__":
+    # IOL_DEBUG=1 muestra también los errores que el programa ignora a propósito (datos que faltan, redes caídas, etc.)
+    logging.basicConfig(level=logging.DEBUG if os.environ.get("IOL_DEBUG") else logging.WARNING, format="%(name)s: %(message)s")
     try:
         main()
     except SystemExit as se:

@@ -1,6 +1,6 @@
 name: Publicar bot
 
-# Publica el bot de Telegram en Cloudflare sin necesidad de la Mac: corre solo cuando cambia algo en bot/,
+# Publica el bot de Telegram en Cloudflare sin necesidad de la Mac: corre solo cuando cambia algo en bot/ (o la llave de la billetera),
 # o a mano desde la pestaña Actions ("Run workflow"). Necesita el secreto CLOUDFLARE_API_TOKEN
 # (plantilla "Edit Cloudflare Workers"); CLOUDFLARE_ACCOUNT_ID es opcional.
 # Los secretos del bot (TELEGRAM_BOT_TOKEN, GITHUB_TOKEN, etc.) quedan como están en Cloudflare: no se pisan.
@@ -8,7 +8,7 @@ name: Publicar bot
 on:
   push:
     branches: [main]
-    paths: ["bot/**"]
+    paths: ["bot/**", "wallet/llave.json"]
   workflow_dispatch:
 
 jobs:
@@ -38,4 +38,6 @@ jobs:
           fi
           printf '\n[[kv_namespaces]]\nbinding = "MEMORIA"\nid = "%s"\n' "$KV_ID" >> wrangler.toml
           npm ci || npm install
-          npx wrangler deploy --var "GITHUB_REPO:${{ github.repository }}"
+          # la billetera web (si ya creaste wallet/llave.json): el bot necesita su llave pública
+          PUB=$(python3 -c "import json;print(json.load(open('../wallet/llave.json'))['publica'])" 2>/dev/null || true)
+          npx wrangler deploy --var "GITHUB_REPO:${{ github.repository }}" ${PUB:+--var "WALLET_PUBLICA:$PUB"}
