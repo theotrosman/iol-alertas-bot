@@ -39,7 +39,7 @@ jobs:
       - run: pip install -r requirements.txt
 
       # memoria entre corridas: precios en caché, backtest, alertas enviadas, registro
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v6
         with:
           path: |
             datos
@@ -136,7 +136,7 @@ jobs:
             git pull --rebase -q && git push -q
           fi
 
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v6
         if: always()
         with:
           path: |
