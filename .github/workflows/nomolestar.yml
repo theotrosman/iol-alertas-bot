@@ -11,7 +11,7 @@ jobs:
   cambiar:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Avisar al bot
         env:
           DIARIO_CLAVE: ${{ secrets.DIARIO_CLAVE }}
